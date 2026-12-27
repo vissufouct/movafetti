@@ -59,6 +59,7 @@ export type CalStatus = { phase: CalPhase; progress: number; prompt: CalPrompt; 
 type Snap = Record<JointName, Vec>
 
 const FRAMING: JointName[] = ['nose', 'lWrist', 'rWrist', 'lAnkle', 'rAnkle', 'lShoulder', 'rShoulder', 'lHip', 'rHip']
+const FRAMING_SMALL_ROOM: JointName[] = ['nose', 'lWrist', 'rWrist', 'lShoulder', 'rShoulder', 'lHip', 'rHip']
 
 /** Framing / lane checks shared by calibration and validation. Returns a prompt or null. */
 export function framingIssue(
@@ -68,9 +69,11 @@ export function framingIssue(
   frameH: number,
   margin = CAL_TUNING.margin,
   solo = false,
+  smallRoom = false,
 ): CalPrompt {
-  const missing = FRAMING.filter((n) => !j[n].ok)
-  if (missing.length >= 6) return 'improve-lighting'
+  const required = smallRoom ? FRAMING_SMALL_ROOM : FRAMING
+  const missing = required.filter((n) => !j[n].ok)
+  if (missing.length >= (smallRoom ? 5 : 6)) return 'improve-lighting'
   if (!j.lHip.ok || !j.rHip.ok || !j.lShoulder.ok || !j.rShoulder.ok) return 'step-in'
   if (!solo) {
     const hip = mid(j.lHip, j.rHip)
@@ -78,11 +81,12 @@ export function framingIssue(
     if (lane === 'P1' && hx >= LANE_TUNING.p1Max) return 'move-left'
     if (lane === 'P2' && hx <= LANE_TUNING.p2Min) return 'move-right'
   }
-  if (!j.lAnkle.ok || !j.rAnkle.ok || !j.nose.ok) return 'step-back'
+  if (!j.nose.ok) return 'step-back'
+  if (!smallRoom && (!j.lAnkle.ok || !j.rAnkle.ok)) return 'step-back'
   const mx = margin * frameW
   const my = margin * frameH
   if (j.nose.y < my) return 'step-back'
-  if (j.lAnkle.y > frameH - my || j.rAnkle.y > frameH - my) return 'step-back'
+  if (!smallRoom && (j.lAnkle.y > frameH - my || j.rAnkle.y > frameH - my)) return 'step-back'
   for (const n of ['lWrist', 'rWrist'] as JointName[]) {
     if (!j[n].ok) return 'step-back'
     if (j[n].y < my) return 'step-back'
@@ -120,7 +124,7 @@ export class Calibrator {
     return { phase: this.phase, progress: this.phase === 'done' ? 1 : this.progress / this.duration(), prompt: this.prompt, reduced: this.reduced }
   }
 
-  update(f: PlayerFrame | null, t: number, frameW: number, frameH: number, solo = false): CalStatus {
+  update(f: PlayerFrame | null, t: number, frameW: number, frameH: number, solo = false, smallRoom = false): CalStatus {
     const dt = this.lastT === null ? 0 : Math.min(100, Math.max(0, t - this.lastT))
     this.lastT = t
     if (this.phase === 'done') return this.status()
@@ -131,7 +135,7 @@ export class Calibrator {
     }
     if (!f || !f.valid) return bad('step-in')
     const j = f.j
-    let issue = framingIssue(this.lane, j, frameW, frameH, this.cfg.margin, solo)
+    let issue = framingIssue(this.lane, j, frameW, frameH, this.cfg.margin, solo, smallRoom)
 
     if (this.phase === 'wide' && !this.reduced && issue !== null && issue !== 'step-in' && issue !== 'improve-lighting') {
       // wrists leaving the image while spreading arms → elbows-bent fallback
@@ -178,8 +182,15 @@ export class Calibrator {
     if (this.progress >= this.duration()) {
       if (this.phase === 'relaxed') {
         const r = this.samples.relaxed
-        const F = median(r.map((s) => (s.lAnkle.y + s.rAnkle.y) / 2))
-        this.h0 = F - median(r.map((s) => s.nose.y))
+        const noseY = median(r.map((s) => s.nose.y))
+        const hipY = median(r.map((s) => (s.lHip.y + s.rHip.y) / 2))
+        if (smallRoom) {
+          const noseToHip = Math.max(40, hipY - noseY)
+          this.h0 = noseToHip / 0.46
+        } else {
+          const F = median(r.map((s) => (s.lAnkle.y + s.rAnkle.y) / 2))
+          this.h0 = F - noseY
+        }
         this.w0 = median(r.map((s) => dist(s.lShoulder, s.rShoulder)))
         this.phase = 'wide'
       } else if (this.phase === 'wide') this.phase = 'overhead'
@@ -190,9 +201,9 @@ export class Calibrator {
     return this.status()
   }
 
-  result(frameW: number, frameH: number): Calibration | null {
+  result(frameW: number, frameH: number, smallRoom = false): Calibration | null {
     if (this.phase !== 'done') return null
-    return computeCalibration(this.lane, this.samples, this.reduced, frameW, frameH)
+    return computeCalibration(this.lane, this.samples, this.reduced, frameW, frameH, smallRoom)
   }
 }
 
@@ -202,14 +213,17 @@ export function computeCalibration(
   reduced: boolean,
   frameW: number,
   frameH: number,
+  smallRoom = false,
 ): Calibration {
   const r = samples.relaxed
   const m = (f: (s: Snap) => number, set: Snap[] = r) => median(set.map(f))
   const hipX = m((s) => (s.lHip.x + s.rHip.x) / 2)
   const hipY = m((s) => (s.lHip.y + s.rHip.y) / 2)
-  const F = m((s) => (s.lAnkle.y + s.rAnkle.y) / 2)
   const noseY = m((s) => s.nose.y)
-  const H = F - noseY
+  const rawF = m((s) => (s.lAnkle.y + s.rAnkle.y) / 2)
+  const noseToHip = Math.max(40, hipY - noseY)
+  const H = smallRoom ? noseToHip / 0.46 : Math.max(60, rawF - noseY)
+  const F = smallRoom ? hipY + H * 0.54 : rawF
   const W = m((s) => dist(s.lShoulder, s.rShoulder))
   const hipWidth = m((s) => dist(s.lHip, s.rHip))
   const avg2 = (s: Snap, a1: JointName, b1: JointName, a2: JointName, b2: JointName) => (dist(s[a1], s[b1]) + dist(s[a2], s[b2])) / 2
@@ -221,8 +235,8 @@ export function computeCalibration(
     m((s) => avg2(s, 'lElbow', 'lWrist', 'rElbow', 'rWrist')),
     samples.wide.length ? m((s) => avg2(s, 'lElbow', 'lWrist', 'rElbow', 'rWrist'), samples.wide) : 0,
   )
-  const thigh = m((s) => avg2(s, 'lHip', 'lKnee', 'rHip', 'rKnee'))
-  const shin = m((s) => avg2(s, 'lKnee', 'lAnkle', 'rKnee', 'rAnkle'))
+  const thigh = smallRoom ? H * 0.24 : m((s) => avg2(s, 'lHip', 'lKnee', 'rHip', 'rKnee'))
+  const shin = smallRoom ? H * 0.24 : m((s) => avg2(s, 'lKnee', 'lAnkle', 'rKnee', 'rAnkle'))
   const torso = m((s) => dist(mid(s.lHip, s.rHip), mid(s.lShoulder, s.rShoulder)))
   const neck = m((s) => dist(mid(s.lShoulder, s.rShoulder), s.nose))
 
@@ -238,6 +252,14 @@ export function computeCalibration(
   // neutral descriptor from the median relaxed pose
   const medPose = {} as Record<JointName, PJoint>
   for (const n of Object.keys(r[0]) as JointName[]) medPose[n] = { x: m((s) => s[n].x), y: m((s) => s[n].y), ok: true }
+  if (smallRoom) {
+    // Synthesize lower-body neutral joints for clean pose-similarity baselines
+    const halfHip = hipWidth / 2
+    medPose.lKnee = { x: hipX - halfHip, y: hipY + thigh, ok: true }
+    medPose.rKnee = { x: hipX + halfHip, y: hipY + thigh, ok: true }
+    medPose.lAnkle = { x: hipX - halfHip, y: F, ok: true }
+    medPose.rAnkle = { x: hipX + halfHip, y: F, ok: true }
+  }
   const neutralDesc = describe(medPose, 0.02 * H).desc
 
   return {

@@ -431,7 +431,7 @@ export class MotionPartyApp {
     this.renderUI()
 
     try {
-      await this.camera.start(this.stageVideo, deviceId)
+      await this.camera.start(this.stageVideo, deviceId, { tallFrame: this.settings.tallFrame })
       this.cameraDevices = await this.camera.listDevices()
       this.frameW = this.stageVideo.videoWidth || SYNTH_W
       this.frameH = this.stageVideo.videoHeight || SYNTH_H
@@ -1072,7 +1072,7 @@ export class MotionPartyApp {
       }
 
       const cal = this.calibrators[activeLane]
-      const st = cal.update(this.lastFrame.players[activeLane], now, this.frameW, this.frameH, this.isSolo || this.isOnline)
+      const st = cal.update(this.lastFrame.players[activeLane], now, this.frameW, this.frameH, this.isSolo || this.isOnline, this.settings.smallRoom)
 
       // Voice cue ("Hold still") + rhythmic bips (bip, bip, bip...) as progress climbs
       if (st.phase !== 'done') {
@@ -1104,7 +1104,7 @@ export class MotionPartyApp {
       }
 
       if (st.phase === 'done') {
-        const res = cal.result(this.frameW, this.frameH)
+        const res = cal.result(this.frameW, this.frameH, this.settings.smallRoom)
         if (res) {
           this.calibrations[activeLane] = res
           if (this.isOnline && activeLane === this.onlineLocalLane) {
@@ -2360,6 +2360,31 @@ export class MotionPartyApp {
     this.uiLayer.append(wrap)
   }
 
+  private buildZoomRailHtml(): string {
+    const caps = this.camera.zoomCapabilities
+    if (!this.camera.isActive || !caps) return ''
+    const val = this.camera.zoomValue ?? caps.min
+    return `
+      <div class="zoom-rail" aria-label="Camera hardware zoom">
+        <span style="font-size:11px;font-weight:900;color:var(--muted);">ZOOM</span>
+        <span style="font-size:14px;font-weight:900;">+</span>
+        <input type="range" data-cam-zoom min="${caps.min}" max="${caps.max}" step="${caps.step}" value="${val}" aria-label="Camera zoom level" />
+        <span style="font-size:14px;font-weight:900;">−</span>
+        <span class="zoom-rail-val tabular" data-cam-zoom-val>${val.toFixed(1)}×</span>
+      </div>
+    `
+  }
+
+  private bindZoomRail(root: HTMLElement) {
+    const slider = root.querySelector<HTMLInputElement>('[data-cam-zoom]')
+    const label = root.querySelector<HTMLElement>('[data-cam-zoom-val]')
+    slider?.addEventListener('input', () => {
+      const target = Number(slider.value)
+      if (label) label.textContent = `${target.toFixed(1)}×`
+      void this.camera.setZoom(target)
+    })
+  }
+
   private renderSetup() {
     const camReady = (this.camera.isActive || Boolean(this.synthetic)) && Boolean(this.provider?.status().ready)
     const overlay = document.createElement('div')
@@ -2387,7 +2412,15 @@ export class MotionPartyApp {
                     </div>`
                   : ''
               }
-              <div class="row" style="margin-bottom:12px;">
+              <div class="row" style="margin-bottom:12px;flex-wrap:wrap;gap:12px;">
+                <label class="toggle-label">
+                  <input type="checkbox" data-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
+                  Small Room Mode (head to hips)
+                </label>
+                <label class="toggle-label">
+                  <input type="checkbox" data-toggle="tallFrame" ${this.settings.tallFrame ? 'checked' : ''} />
+                  Tall Frame (4:3 · +25% height)
+                </label>
                 <label class="toggle-label">
                   <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
                   Low Impact (no jumps or kicks)
@@ -2408,6 +2441,7 @@ export class MotionPartyApp {
             </div>`
           : `<div></div>`
       }
+      ${this.buildZoomRailHtml()}
       <div class="stage-bottom-bar">
         ${
           this.cameraDevices.length > 1
@@ -2416,11 +2450,24 @@ export class MotionPartyApp {
                 .join('')}</select></label>`
             : ''
         }
-        <span style="font-size:14px;color:var(--muted);">Stand on the P1 (left) and P2 (right) marks so head & ankles fit.</span>
+        <label class="toggle-label" style="font-size:13px;">
+          <input type="checkbox" data-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
+          Small Room
+        </label>
+        <label class="toggle-label" style="font-size:13px;">
+          <input type="checkbox" data-toggle="tallFrame" ${this.settings.tallFrame ? 'checked' : ''} />
+          Tall 4:3
+        </label>
+        <span style="font-size:13px;color:var(--muted);">${
+          this.settings.smallRoom
+            ? 'Small Room: fit head & hips in frame (ankles optional).'
+            : 'Stand on the P1 (left) and P2 (right) marks so head & ankles fit.'
+        }</span>
         ${camReady ? `<button class="btn btn-primary" data-autofocus data-act="go-cal">Start Calibration</button>` : ''}
         <button class="btn" data-act="back">Back</button>
       </div>
     `
+    this.bindZoomRail(overlay)
     overlay.querySelector('[data-act="enable-cam"]')?.addEventListener('click', () => void this.startLiveCamera())
     overlay.querySelector('[data-act="synth"]')?.addEventListener('click', () => void this.enableSyntheticTestMode())
     overlay.querySelector('[data-act="go-cal"]')?.addEventListener('click', () => this.startCalibration())
@@ -2428,9 +2475,22 @@ export class MotionPartyApp {
     overlay.querySelectorAll('[data-act="back"]').forEach((b) =>
       b.addEventListener('click', () => this.go(this.isOnline ? 'online-lobby' : 'choose')),
     )
-    overlay.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
-      this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
-    })
+    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="lowImpact"]').forEach((el) =>
+      el.addEventListener('change', () => this.settingsStore.update({ lowImpact: el.checked })),
+    )
+    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="smallRoom"]').forEach((el) =>
+      el.addEventListener('change', () => {
+        this.settingsStore.update({ smallRoom: el.checked })
+        this.renderUI()
+      }),
+    )
+    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="tallFrame"]').forEach((el) =>
+      el.addEventListener('change', () => {
+        this.settingsStore.update({ tallFrame: el.checked })
+        if (this.camera.isActive) void this.startLiveCamera(this.camera.deviceId ?? undefined)
+        else this.renderUI()
+      }),
+    )
     overlay.querySelector<HTMLSelectElement>('[data-act="cam-select"]')?.addEventListener('change', (e) => {
       void this.startLiveCamera((e.target as HTMLSelectElement).value)
     })
@@ -2449,13 +2509,27 @@ export class MotionPartyApp {
         </div>
       </div>
       <div></div>
+      ${this.buildZoomRailHtml()}
       <div class="stage-bottom-bar">
-        <span>Hands-free calibration (one player at a time): match the example avatar & hold still for the beeps.</span>
+        <span>${
+          this.settings.smallRoom
+            ? 'Small Room Mode: fit head & hips (ankles optional) & hold still for the beeps.'
+            : 'Hands-free calibration: match the example avatar & hold still for the beeps.'
+        }</span>
+        <label class="toggle-label" style="font-size:13px;">
+          <input type="checkbox" data-cal-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
+          Small Room
+        </label>
         ${this.calStage === 'wait-hand' ? `<button class="btn btn-primary" data-autofocus data-act="start-next-cal">Start ${name} Now</button>` : ''}
         <button class="btn" data-act="restart-cal">Reset</button>
         <button class="btn" data-act="back">Back</button>
       </div>
     `
+    this.bindZoomRail(overlay)
+    overlay.querySelector<HTMLInputElement>('[data-cal-toggle="smallRoom"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ smallRoom: (e.target as HTMLInputElement).checked })
+      this.startCalibration(true)
+    })
     overlay.querySelector('[data-act="start-next-cal"]')?.addEventListener('click', () => {
       this.calStage = 'calibrating'
       this.calWaitHandMs = 0
@@ -2964,6 +3038,10 @@ export class MotionPartyApp {
         </div>
         <div class="panel">
           <div class="row-between" style="margin-bottom:12px;">
+            <label class="toggle-label"><input type="checkbox" data-set="smallRoom" ${s.smallRoom ? 'checked' : ''} /> Small Room Mode (head to hips — no ankles needed)</label>
+            <label class="toggle-label"><input type="checkbox" data-set="tallFrame" ${s.tallFrame ? 'checked' : ''} /> Tall Frame (4:3 · +25% vertical FOV)</label>
+          </div>
+          <div class="row-between" style="margin-bottom:12px;">
             <label class="toggle-label"><input type="checkbox" data-set="lowImpact" ${s.lowImpact ? 'checked' : ''} /> Low Impact (no jumps/kicks)</label>
             <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> Reduced Motion</label>
           </div>
@@ -3007,7 +3085,11 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
     wrap.querySelectorAll<HTMLInputElement>('[data-set]').forEach((el) =>
       el.addEventListener('change', () => {
-        this.settingsStore.update({ [el.dataset.set!]: el.checked } as Partial<Settings>)
+        const key = el.dataset.set!
+        this.settingsStore.update({ [key]: el.checked } as Partial<Settings>)
+        if (key === 'tallFrame' && this.camera.isActive) {
+          void this.startLiveCamera(this.camera.deviceId ?? undefined)
+        }
       }),
     )
     wrap.querySelectorAll<HTMLInputElement>('[data-range]').forEach((el) =>

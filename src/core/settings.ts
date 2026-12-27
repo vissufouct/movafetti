@@ -15,6 +15,10 @@ export type Settings = {
   timingOffsetMs: number
   /** Developer diagnostic overlay (FPS, pose age, dropped samples, pause reasons). */
   diagnostics: boolean
+  /** Small Room Mode: calibrate & play using head-to-hips when ankles don't fit in frame. */
+  smallRoom: boolean
+  /** Tall Frame (4:3): request uncropped 4:3 vertical FOV for ~25% more headroom & legroom. */
+  tallFrame: boolean
   modelVariant: PoseModelVariant
   providerMode: ProviderMode
 }
@@ -29,6 +33,8 @@ export const DEFAULT_SETTINGS: Settings = {
   muted: false,
   timingOffsetMs: 0,
   diagnostics: false,
+  smallRoom: false,
+  tallFrame: false,
   modelVariant: 'full',
   providerMode: 'full-frame',
 }
@@ -52,6 +58,8 @@ function clampSettings(raw: Partial<Settings>): Settings {
     muted: Boolean(raw.muted ?? DEFAULT_SETTINGS.muted),
     timingOffsetMs: Math.round(num(raw.timingOffsetMs, DEFAULT_SETTINGS.timingOffsetMs, -200, 200)),
     diagnostics: Boolean(raw.diagnostics ?? DEFAULT_SETTINGS.diagnostics),
+    smallRoom: Boolean(raw.smallRoom ?? DEFAULT_SETTINGS.smallRoom),
+    tallFrame: Boolean(raw.tallFrame ?? DEFAULT_SETTINGS.tallFrame),
     modelVariant: raw.modelVariant === 'lite' ? 'lite' : 'full',
     providerMode: raw.providerMode === 'split-crop' ? 'split-crop' : 'full-frame',
   }

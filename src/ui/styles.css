@@ -724,3 +724,36 @@ select,
   font-weight: 900;
   margin: 8px 0 4px;
 }
+
+.zoom-rail {
+  pointer-events: auto;
+  position: fixed;
+  right: 16px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 10px;
+  border-radius: 16px;
+  background: rgba(8, 13, 24, 0.88);
+  border: 1.5px solid var(--p1);
+  backdrop-filter: blur(8px);
+  z-index: 30;
+}
+
+.zoom-rail input[type='range'] {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  height: 150px;
+  width: 24px;
+  accent-color: var(--p1);
+  cursor: pointer;
+}
+
+.zoom-rail-val {
+  font-size: 12px;
+  font-weight: 900;
+  color: var(--p1);
+}

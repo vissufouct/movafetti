@@ -11,6 +11,12 @@ export type CameraDevice = {
   label: string
 }
 
+export type ZoomCapabilities = {
+  min: number
+  max: number
+  step: number
+}
+
 export function classifyCameraError(err: unknown): CameraError {
   if (typeof window !== 'undefined' && !window.isSecureContext) {
     return {
@@ -54,6 +60,8 @@ export class CameraManager {
   private activeDeviceId: string | null = null
   private onEndedCb: (() => void) | null = null
   lastError: CameraError | null = null
+  zoomCapabilities: ZoomCapabilities | null = null
+  zoomValue: number | null = null
 
   get isActive(): boolean {
     return Boolean(this.stream && this.stream.getVideoTracks().some((t) => t.readyState === 'live'))
@@ -83,7 +91,7 @@ export class CameraManager {
     }
   }
 
-  async start(videoEl: HTMLVideoElement, deviceId?: string): Promise<void> {
+  async start(videoEl: HTMLVideoElement, deviceId?: string, opts?: { tallFrame?: boolean }): Promise<void> {
     this.lastError = null
     if (typeof window !== 'undefined' && !window.isSecureContext) {
       this.lastError = classifyCameraError(null)
@@ -101,9 +109,11 @@ export class CameraManager {
     // Stop any previous stream before opening a new one (guarantees single active stream).
     this.stop()
 
+    const tall = Boolean(opts?.tallFrame)
     const videoConstraints: MediaTrackConstraints = {
-      width: { ideal: 1280 },
+      width: { ideal: tall ? 960 : 1280 },
       height: { ideal: 720 },
+      ...(tall ? { aspectRatio: { ideal: 4 / 3 } } : {}),
       frameRate: { ideal: 30 },
       ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: 'user' }),
     }
@@ -114,6 +124,7 @@ export class CameraManager {
       this.video = videoEl
       const track = stream.getVideoTracks()[0]
       this.activeDeviceId = track?.getSettings?.().deviceId ?? deviceId ?? null
+      this.readZoomCapabilities(track)
       if (track) {
         track.addEventListener('ended', () => {
           if (this.stream === stream) {
@@ -132,7 +143,48 @@ export class CameraManager {
     }
   }
 
+  private readZoomCapabilities(track?: MediaStreamTrack) {
+    this.zoomCapabilities = null
+    this.zoomValue = null
+    if (!track || typeof track.getCapabilities !== 'function') return
+    try {
+      const caps = track.getCapabilities() as MediaTrackCapabilities & {
+        zoom?: { min?: number; max?: number; step?: number }
+      }
+      const z = caps.zoom
+      if (z && typeof z.min === 'number' && typeof z.max === 'number' && z.max > z.min) {
+        this.zoomCapabilities = {
+          min: z.min,
+          max: z.max,
+          step: typeof z.step === 'number' && z.step > 0 ? z.step : 0.1,
+        }
+        const st = track.getSettings?.() as MediaTrackSettings & { zoom?: number }
+        this.zoomValue = typeof st?.zoom === 'number' ? st.zoom : z.min
+      }
+    } catch {
+      // Browser/device does not expose zoom capabilities
+    }
+  }
+
+  /** Apply real hardware zoom on devices that expose MediaTrackCapabilities.zoom. */
+  async setZoom(value: number): Promise<number | null> {
+    const track = this.stream?.getVideoTracks()[0]
+    if (!track || !this.zoomCapabilities) return null
+    const clamped = Math.max(this.zoomCapabilities.min, Math.min(this.zoomCapabilities.max, value))
+    try {
+      await track.applyConstraints({
+        advanced: [{ zoom: clamped } as MediaTrackConstraintSet],
+      })
+      this.zoomValue = clamped
+      return clamped
+    } catch {
+      return this.zoomValue
+    }
+  }
+
   stop() {
+    this.zoomCapabilities = null
+    this.zoomValue = null
     if (this.stream) {
       for (const t of this.stream.getTracks()) {
         try {

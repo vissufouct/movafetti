@@ -250,3 +250,25 @@ suite('A04 & A05: MatchEngine FPS independence and pause hygiene', () => {
     expect(eng.timeMs).toBe(before)
   })
 })
+
+suite('Small Room Mode calibration', () => {
+  it('calibrates cleanly without ankles visible by estimating height and floor from head-to-hips', () => {
+    const cal = new Calibrator('P1')
+    const filter = new TrackFilter('P1')
+    const mkUpperFrame = (action: 'relaxed' | 'wide' | 'overhead', t: number): PlayerFrame => {
+      const pose = buildSyntheticPose('P1', { action, scale: 1, confidence: 0.95 })!
+      // Simulate ankles cut off below desk/frame
+      pose.lAnkle = { x: pose.lAnkle.x, y: SYNTH_H + 80, confidence: 0 }
+      pose.rAnkle = { x: pose.rAnkle.x, y: SYNTH_H + 80, confidence: 0 }
+      return filter.update({ lane: 'P1', valid: true, joints: pose }, t)
+    }
+    let t = 0
+    for (let i = 0; i < 60; i++, t += 33) cal.update(mkUpperFrame('relaxed', t), t, SYNTH_W, SYNTH_H, true, true)
+    for (let i = 0; i < 45; i++, t += 33) cal.update(mkUpperFrame('wide', t), t, SYNTH_W, SYNTH_H, true, true)
+    for (let i = 0; i < 45; i++, t += 33) cal.update(mkUpperFrame('overhead', t), t, SYNTH_W, SYNTH_H, true, true)
+    const res = cal.result(SYNTH_W, SYNTH_H, true)
+    expect(res).not.toBeNull()
+    expect(res!.H).toBeGreaterThan(250)
+    expect(res!.F).toBeGreaterThan(res!.neutralHipY)
+  })
+})
