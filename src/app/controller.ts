@@ -6,7 +6,7 @@ import { TrackFilter } from '../core/filter'
 import { toDisplayPose } from '../core/landmarks'
 import { LaneTracker } from '../core/lanes'
 import { ReadinessController, type ReadyState } from '../core/readiness'
-import { newSeed, shuffle } from '../core/rng'
+import { makeRng, newSeed, shuffle } from '../core/rng'
 import {
   advanceCircuit,
   CIRCUIT_MIN_PER_GAME_S,
@@ -186,6 +186,8 @@ export class MotionPartyApp {
   private onlineRemoteTrackAtMs = -Infinity
   private onlineMetrics: OnlineMetrics = { rttMs: null, kbPerSec: 0 }
   private onlineCopied = false
+  private onlineRoomMode: 'quick' | 'circuit' = 'quick'
+  private onlineModeSummary = ''
   private cameraDevices: CameraDevice[] = []
   private cameraError: CameraError | null = null
   private providerError: string | null = null
@@ -1264,14 +1266,18 @@ export class MotionPartyApp {
 
       if (this.engine.phase === 'finished' && this.engine.result) {
         this.lastResult = this.engine.result
-        if (this.isOnline && this.onlineRole === 'host') {
-          this.onlinePeer?.sendControl({ type: 'result', result: this.engine.result })
-        }
         if (this.playMode === 'circuit' && this.circuit) {
           this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
         } else if (this.playMode === 'tournament' && this.tournament && this.tournamentRecordedMatchId !== this.currentMatchId) {
           this.tournamentRecordedMatchId = this.currentMatchId
           this.tournament = recordTournamentGame(this.tournament, this.engine.result)
+        }
+        if (this.isOnline && this.onlineRole === 'host') {
+          this.onlinePeer?.sendControl({
+            type: 'result',
+            result: this.engine.result,
+            standings: this.circuit ? { ...this.circuit.standings } : undefined,
+          })
         }
         this.go('result')
       } else if (this.engine.phase !== 'playing') {
@@ -2722,14 +2728,18 @@ export class MotionPartyApp {
             inCircuit && this.circuit
               ? `<div class="panel" style="text-align:left;border-color:var(--p1);">
                   <div class="row-between">
-                    <strong>Circuit Standings (${this.circuit.entries.length} / ${this.circuit.games.length})</strong>
-                    <span class="tabular" data-testid="circuit-standings">P1 ${this.circuit.standings.P1} – ${this.circuit.standings.P2} P2</span>
+                    <strong>${this.isOnline ? 'Online ' : ''}Circuit Standings (${this.circuit.entries.length} / ${this.circuit.games.length})</strong>
+                    <span class="tabular" data-testid="circuit-standings">${p1Title} ${this.circuit.standings.P1} – ${this.circuit.standings.P2} ${p2Title}</span>
                   </div>
                   <p style="margin:8px 0 0;color:var(--gold);font-weight:700;" data-circuit-countdown>
                     ${
-                      circuitDone
-                        ? 'Showing Circuit Champions in 5 s…'
-                        : `Hands-free: loading ${GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title} in 5 s…`
+                      this.isOnline && this.onlineRole === 'guest'
+                        ? circuitDone
+                          ? 'Waiting for Host to show Circuit Champions…'
+                          : `Next up: ${GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title}…`
+                        : circuitDone
+                          ? 'Showing Circuit Champions in 5 s…'
+                          : `Hands-free: loading ${GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title} in 5 s…`
                     }
                   </p>
                 </div>`
@@ -2750,9 +2760,13 @@ export class MotionPartyApp {
             ${
               this.isOnline
                 ? this.onlineRole === 'host'
-                  ? `<button class="btn btn-primary" data-autofocus data-act="online-rematch">Rematch</button>
-                     <button class="btn" data-act="online-lobby">Back to Online Room</button>
-                     <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
+                  ? inCircuit
+                    ? `<button class="btn btn-primary" data-autofocus data-act="next-circuit">${circuitDone ? 'View Circuit Champions' : 'Next Game'}</button>
+                       <button class="btn" data-act="online-lobby">Back to Online Room</button>
+                       <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
+                    : `<button class="btn btn-primary" data-autofocus data-act="online-rematch">Rematch</button>
+                       <button class="btn" data-act="online-lobby">Back to Online Room</button>
+                       <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
                   : `<button class="btn btn-primary" data-autofocus data-act="online-lobby">Back to Online Room</button>
                      <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
                 : inTournament
@@ -2798,15 +2812,22 @@ export class MotionPartyApp {
       this.clearCircuitAutoNext()
       if (!this.circuit) return
       if (isCircuitFinished(this.circuit)) {
+        if (this.isOnline && this.onlineRole === 'host') {
+          this.onlinePeer?.sendControl({ type: 'circuit-done', standings: { ...this.circuit.standings } })
+        }
         this.go('circuit-done')
       } else {
         this.circuit = advanceCircuit(this.circuit)
         this.selectedGame = this.circuit.games[this.circuit.index]
-        this.enterIntro('ready')
+        if (this.isOnline && this.onlineRole === 'host') {
+          this.launchOnlineCircuitGame()
+        } else {
+          this.enterIntro('ready')
+        }
       }
     }
     wrap.querySelector('[data-act="next-circuit"]')?.addEventListener('click', advanceCircuitNow)
-    if (inCircuit && this.circuit) {
+    if (inCircuit && this.circuit && (!this.isOnline || this.onlineRole === 'host')) {
       this.circuitAutoNextSec = 5
       const nextGameTitle = circuitDone
         ? ''
@@ -2845,8 +2866,11 @@ export class MotionPartyApp {
       this.go('home')
       return
     }
+    const p1Title = this.isOnline ? this.playerNameForLane('P1') : 'P1'
+    const p2Title = this.isOnline ? this.playerNameForLane('P2') : 'P2'
     const champ = circuitChampion(this.circuit)
-    const title = champ === 'joint' ? 'Joint Champions!' : `${champ} Wins the Circuit!`
+    const champName = champ === 'P1' ? p1Title : champ === 'P2' ? p2Title : ''
+    const title = champ === 'joint' ? 'Joint Champions!' : `${champName} Wins the Circuit!`
     const wrap = document.createElement('div')
     wrap.className = 'screen'
     wrap.innerHTML = `
@@ -2854,23 +2878,33 @@ export class MotionPartyApp {
         <div class="panel" style="text-align:center;">
           <h1 class="display-title" style="margin:0 0 8px;font-size:42px;">${title}</h1>
           <p class="tabular" style="font-size:22px;font-weight:800;margin:0 0 16px;" data-testid="final-standings">
-            Final Standings: P1 ${this.circuit.standings.P1} – ${this.circuit.standings.P2} P2
+            Final Standings: ${p1Title} ${this.circuit.standings.P1} – ${this.circuit.standings.P2} ${p2Title}
           </p>
           <table class="circuit-table">
             <thead><tr><th>Game</th><th>Winner</th><th>Points</th></tr></thead>
             <tbody>
               ${this.circuit.entries
-                .map(
-                  (e) =>
-                    `<tr><td>${GAMES[e.gameId].title}</td><td>${e.result.winner.toUpperCase()}</td><td class="tabular">${e.points.P1}–${e.points.P2}</td></tr>`,
-                )
+                .map((e) => {
+                  const wLabel =
+                    e.result.winner === 'P1'
+                      ? p1Title
+                      : e.result.winner === 'P2'
+                        ? p2Title
+                        : e.result.winner.toUpperCase()
+                  return `<tr><td>${GAMES[e.gameId].title}</td><td>${wLabel}</td><td class="tabular">${e.points.P1}–${e.points.P2}</td></tr>`
+                })
                 .join('')}
             </tbody>
           </table>
           <div class="row" style="justify-content:center;margin-top:16px;">
-            <button class="btn btn-primary" data-autofocus data-act="new-circuit">Play Circuit Again</button>
-            <button class="btn" data-act="home">Home</button>
-            <button class="btn btn-danger" data-act="end">End Session</button>
+            ${
+              this.isOnline
+                ? `<button class="btn btn-primary" data-autofocus data-act="online-lobby">Back to Online Room</button>
+                   <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
+                : `<button class="btn btn-primary" data-autofocus data-act="new-circuit">Play Circuit Again</button>
+                   <button class="btn" data-act="home">Home</button>
+                   <button class="btn btn-danger" data-act="end">End Session</button>`
+            }
           </div>
         </div>
       </div>
@@ -2882,10 +2916,6 @@ export class MotionPartyApp {
       this.enterIntro('auto')
     })
     wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
-    wrap.querySelector('[data-act="online-rematch"]')?.addEventListener('click', () => {
-      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
-      this.launchOnlineMatch()
-    })
     wrap.querySelector('[data-act="online-lobby"]')?.addEventListener('click', () => {
       if (this.onlineRole === 'host') this.onlinePeer?.sendControl({ type: 'back-to-lobby' })
       this.go('online-lobby')
@@ -3111,6 +3141,9 @@ export class MotionPartyApp {
             if (myCal) {
               this.onlinePeer?.sendControl({ type: 'cal', cal: serializeCalibration(myCal) })
             }
+            if (this.onlineRole === 'host') {
+              this.sendOnlineModePreview()
+            }
           }
           if (st === 'waiting' || st === 'error') {
             this.onlineRemoteTrack = null
@@ -3215,9 +3248,40 @@ export class MotionPartyApp {
         )
         if (this.screen === 'online-lobby') this.renderUI()
         break
+      case 'mode-preview':
+        this.onlineRoomMode = msg.mode
+        this.onlineModeSummary = msg.summary
+        if (this.screen === 'online-lobby') this.renderUI()
+        break
       case 'start-match':
         this.selectedGame = msg.gameId
         this.rhythmMode = msg.rhythmMode
+        if (msg.circuit) {
+          this.playMode = 'circuit'
+          if (!this.circuit || msg.circuit.index === 0) {
+            this.circuit = {
+              active: true,
+              lockedDifficulty: msg.difficulty,
+              lockedLowImpact: msg.lowImpact,
+              totalDurationMin: msg.circuit.totalDurationMin,
+              perGameMs: msg.circuit.perGameMs,
+              index: msg.circuit.index,
+              games: [...msg.circuit.games],
+              entries: [],
+              committedIds: new Set(),
+              standings: { ...msg.circuit.standings },
+            }
+          } else {
+            this.circuit = {
+              ...this.circuit,
+              index: msg.circuit.index,
+              standings: { ...msg.circuit.standings },
+            }
+          }
+        } else {
+          this.playMode = 'quick'
+          this.circuit = null
+        }
         this.startMatch(false, {
           seed: msg.seed,
           matchId: msg.matchId,
@@ -3230,8 +3294,19 @@ export class MotionPartyApp {
       case 'result':
         if (this.onlineRole === 'guest') {
           this.lastResult = msg.result
+          if (this.playMode === 'circuit' && this.circuit) {
+            this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, msg.result)
+            if (msg.standings) this.circuit = { ...this.circuit, standings: { ...msg.standings } }
+          }
           this.audio.stopMusic()
           this.go('result')
+        }
+        break
+      case 'circuit-done':
+        if (this.onlineRole === 'guest' && this.circuit) {
+          this.circuit = { ...this.circuit, standings: { ...msg.standings } }
+          this.audio.stopMusic()
+          this.go('circuit-done')
         }
         break
       case 'back-to-lobby':
@@ -3256,10 +3331,72 @@ export class MotionPartyApp {
     this.startCalibration(true)
   }
 
+  private sendOnlineModePreview() {
+    if (!this.isOnline || this.onlineRole !== 'host' || !this.onlinePeer?.isConnected()) return
+    const chosenCount = Math.max(1, this.circuitSelected.size)
+    const perGameSec = Math.round((this.circuitDurationMin * 60) / chosenCount)
+    const summary =
+      this.onlineRoomMode === 'circuit'
+        ? `Party Circuit · ${chosenCount} games · ${this.circuitDurationMin} min (${perGameSec}s/game)`
+        : `Single Game · ${GAMES[this.selectedGame].title}`
+    this.onlinePeer.sendControl({ type: 'mode-preview', mode: this.onlineRoomMode, summary })
+  }
+
+  private launchOnlineCircuitGame() {
+    if (!this.isOnline || this.onlineRole !== 'host' || !this.circuit) return
+    if (!this.onlinePeer?.isConnected()) return
+    if (!this.calibrations.P1 || !this.calibrations.P2) return
+    const gameId = this.circuit.games[this.circuit.index]
+    this.selectedGame = gameId
+    const seed = newSeed()
+    const matchId = nextMatchId(gameId)
+    const difficulty = this.circuit.lockedDifficulty
+    const lowImpact = this.circuit.lockedLowImpact
+    const rhythmMode: RhythmMode = 'versus'
+    const timeLimitMs = this.circuit.perGameMs
+    this.onlinePeer.sendControl({
+      type: 'start-match',
+      gameId,
+      seed,
+      difficulty,
+      lowImpact,
+      rhythmMode,
+      timeLimitMs,
+      matchId,
+      circuit: {
+        games: [...this.circuit.games],
+        index: this.circuit.index,
+        totalDurationMin: this.circuit.totalDurationMin,
+        perGameMs: this.circuit.perGameMs,
+        standings: { ...this.circuit.standings },
+      },
+    })
+    this.startMatch(false, { seed, matchId, difficulty, lowImpact, rhythmMode, timeLimitMs })
+  }
+
   private launchOnlineMatch() {
     if (!this.isOnline || this.onlineRole !== 'host') return
     if (!this.onlinePeer?.isConnected()) return
     if (!this.calibrations.P1 || !this.calibrations.P2) return
+    if (this.onlineRoomMode === 'circuit') {
+      const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+      if (chosen.length === 0) return
+      const minMins = minCircuitMinutes(chosen.length)
+      if (this.circuitDurationMin < minMins) return
+      this.playMode = 'circuit'
+      this.circuit = createCircuit(
+        this.settings.difficulty,
+        this.settings.lowImpact,
+        this.circuitDurationMin,
+        this.circuitShuffle,
+        undefined,
+        chosen,
+      )
+      this.launchOnlineCircuitGame()
+      return
+    }
+    this.playMode = 'quick'
+    this.circuit = null
     const seed = newSeed()
     const matchId = nextMatchId(this.selectedGame)
     const difficulty = this.settings.difficulty
@@ -3289,11 +3426,20 @@ export class MotionPartyApp {
     const remoteCalDone = Boolean(this.calibrations[remoteLane])
     const myName = this.onlineNickname || this.onlinePlaceholderName
     const remoteName = this.onlineRemoteName || (remoteLane === 'P1' ? 'Host' : 'Player 2')
-    const canStart = this.onlineRole === 'host' && connected && myCalDone && remoteCalDone
     const pingStr = this.onlineMetrics.rttMs !== null ? `${this.onlineMetrics.rttMs} ms` : '…'
 
+    // Circuit fit validation (30 s min per game)
+    const selectedCount = this.circuitSelected.size
+    const maxGamesForDur = Math.floor((this.circuitDurationMin * 60) / CIRCUIT_MIN_PER_GAME_S)
+    const tooManyForDur = this.onlineRoomMode === 'circuit' && selectedCount > maxGamesForDur
+    const removeNeeded = Math.max(0, selectedCount - maxGamesForDur)
+    const circuitValid = this.onlineRoomMode !== 'circuit' || (selectedCount > 0 && !tooManyForDur)
+    const perGameSec = selectedCount > 0 ? Math.round((this.circuitDurationMin * 60) / selectedCount) : 0
+    const canStart = this.onlineRole === 'host' && connected && myCalDone && remoteCalDone && circuitValid
+    const durOptions = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15]
+
     wrap.innerHTML = `
-      <div class="container" style="max-width:880px;padding-top:20px;">
+      <div class="container" style="max-width:900px;padding-top:20px;">
         <div class="row-between" style="margin-bottom:14px;">
           <div>
             <h1 class="display-title" style="margin:0;font-size:32px;">🌐 Play Online <span class="pill" style="font-size:12px;vertical-align:middle;">POSE ONLY · ULTRA LOW DATA</span></h1>
@@ -3327,13 +3473,19 @@ export class MotionPartyApp {
           <div class="name-cards" style="margin:0;">
             <div class="panel" style="border-color:var(--p1);text-align:center;">
               <h2 class="display-title" style="margin:0 0 6px;color:var(--p1);">Host a Room</h2>
-              <p style="color:var(--muted);font-size:14px;margin:0 0 16px;">Generate a simple 6-digit room number and share it with a friend.</p>
-              <button class="btn btn-primary" data-autofocus data-act="create-room" style="width:100%;">Create Room</button>
+              <p style="color:var(--muted);font-size:14px;margin:0 0 12px;">Pick Single Game or Party Circuit, then share your 6-digit room number.</p>
+              <div class="seg-group" role="group" aria-label="Online room mode" style="justify-content:center;margin-bottom:14px;">
+                <button class="seg-btn" type="button" data-online-mode="quick" aria-pressed="${this.onlineRoomMode === 'quick'}">Single Game</button>
+                <button class="seg-btn" type="button" data-online-mode="circuit" aria-pressed="${this.onlineRoomMode === 'circuit'}">Party Circuit</button>
+              </div>
+              <button class="btn btn-primary" data-autofocus data-act="create-room" style="width:100%;">
+                Create ${this.onlineRoomMode === 'circuit' ? 'Circuit' : 'Single Game'} Room
+              </button>
             </div>
 
             <div class="panel" style="border-color:var(--p2);text-align:center;">
               <h2 class="display-title" style="margin:0 0 6px;color:var(--p2);">Join a Room</h2>
-              <p style="color:var(--muted);font-size:14px;margin:0 0 10px;">Enter the 6-digit number from the host.</p>
+              <p style="color:var(--muted);font-size:14px;margin:0 0 16px;">Enter the 6-digit number from the host.</p>
               <div class="row" style="justify-content:center;">
                 <input id="mp-room-code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7"
                   value="${this.onlineRoomInput}"
@@ -3383,27 +3535,83 @@ export class MotionPartyApp {
           <div class="panel">
             ${
               this.onlineRole === 'host'
-                ? `<div class="row-between" style="flex-wrap:wrap;gap:12px;">
-                    <div class="row" style="flex-wrap:wrap;gap:10px;">
-                      <label style="font-weight:800;">Game
-                        <select data-act="online-game" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
-                          ${GAME_ORDER.map((id) => `<option value="${id}" ${id === this.selectedGame ? 'selected' : ''}>${GAMES[id].title}</option>`).join('')}
-                        </select>
-                      </label>
-                      <label style="font-weight:800;">Difficulty
-                        <select data-act="online-diff" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
-                          ${DIFFICULTIES.map((d) => `<option value="${d}" ${d === this.settings.difficulty ? 'selected' : ''}>${d[0].toUpperCase() + d.slice(1)}</option>`).join('')}
-                        </select>
-                      </label>
+                ? `<div class="row-between" style="flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+                    <div class="seg-group" role="group" aria-label="Online room mode">
+                      <button class="seg-btn" type="button" data-online-mode="quick" aria-pressed="${this.onlineRoomMode === 'quick'}">Single Game</button>
+                      <button class="seg-btn" type="button" data-online-mode="circuit" aria-pressed="${this.onlineRoomMode === 'circuit'}">Party Circuit</button>
                     </div>
-                    <button class="btn btn-primary" data-autofocus data-act="online-start" ${canStart ? '' : 'disabled'}>
-                      ${!connected ? 'Waiting for Opponent…' : !myCalDone || !remoteCalDone ? 'Both Players Must Calibrate' : `▶ Start ${GAMES[this.selectedGame].title}`}
-                    </button>
-                  </div>`
-                : `<div class="row-between">
+                    <label style="font-weight:800;">Difficulty
+                      <select data-act="online-diff" style="margin-left:6px;padding:7px 10px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
+                        ${DIFFICULTIES.map((d) => `<option value="${d}" ${d === this.settings.difficulty ? 'selected' : ''}>${d[0].toUpperCase() + d.slice(1)}</option>`).join('')}
+                      </select>
+                    </label>
+                  </div>
+                  ${
+                    this.onlineRoomMode === 'quick'
+                      ? `<div class="row-between" style="flex-wrap:wrap;gap:12px;">
+                          <label style="font-weight:800;">Game
+                            <select data-act="online-game" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
+                              ${GAME_ORDER.map((id) => `<option value="${id}" ${id === this.selectedGame ? 'selected' : ''}>${GAMES[id].title}</option>`).join('')}
+                            </select>
+                          </label>
+                          <button class="btn btn-primary" data-autofocus data-act="online-start" ${canStart ? '' : 'disabled'}>
+                            ${!connected ? 'Waiting for Opponent…' : !myCalDone || !remoteCalDone ? 'Both Players Must Calibrate' : `▶ Start ${GAMES[this.selectedGame].title}`}
+                          </button>
+                        </div>`
+                      : `
+                        <div class="row-between" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+                          <span style="font-weight:800;font-size:14px;">Games (${selectedCount}/${GAME_ORDER.length}) · ${perGameSec}s each</span>
+                          <label class="toggle-label" style="font-size:13px;">
+                            <input type="checkbox" data-act="online-shuffle" ${this.circuitShuffle ? 'checked' : ''} />
+                            Shuffle order
+                          </label>
+                        </div>
+                        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:6px;margin-bottom:12px;">
+                          ${GAME_ORDER.map(
+                            (id) => `<label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;padding:5px 8px;border-radius:8px;background:rgba(15,23,42,0.7);border:1px solid ${this.circuitSelected.has(id) ? 'rgba(34,229,255,0.45)' : 'rgba(148,163,184,0.2)'};cursor:pointer;">
+                              <input type="checkbox" data-online-circuit-game="${id}" ${this.circuitSelected.has(id) ? 'checked' : ''} />
+                              <span>${GAMES[id].title}</span>
+                            </label>`,
+                          ).join('')}
+                        </div>
+                        <div class="row" style="flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+                          <span style="font-weight:800;font-size:13px;color:var(--muted);">Total time:</span>
+                          ${durOptions
+                            .map(
+                              (m) => `<button type="button" class="seg-btn" data-online-dur="${m}" aria-pressed="${this.circuitDurationMin === m}" style="padding:5px 10px;font-size:13px;">${m}m</button>`,
+                            )
+                            .join('')}
+                        </div>
+                        ${
+                          tooManyForDur
+                            ? `<div class="panel" style="border-color:var(--gold);background:rgba(255,216,77,0.1);padding:10px 12px;margin-bottom:10px;">
+                                <div class="row-between" style="flex-wrap:wrap;gap:8px;">
+                                  <span style="color:var(--gold);font-weight:800;font-size:13px;">For ${this.circuitDurationMin} min (min 30s/game), remove ${removeNeeded} ${removeNeeded === 1 ? 'game' : 'games'}.</span>
+                                  <button type="button" class="btn" data-act="online-remove-random" style="padding:6px 10px;font-size:13px;">🎲 Remove ${removeNeeded} Random</button>
+                                </div>
+                              </div>`
+                            : ''
+                        }
+                        <div class="row" style="justify-content:flex-end;">
+                          <button class="btn btn-primary" data-autofocus data-act="online-start" ${canStart ? '' : 'disabled'}>
+                            ${
+                              !connected
+                                ? 'Waiting for Opponent…'
+                                : !myCalDone || !remoteCalDone
+                                  ? 'Both Players Must Calibrate'
+                                  : !circuitValid
+                                    ? 'Adjust Circuit Games / Time'
+                                    : `▶ Start Online Circuit (${selectedCount} games · ${this.circuitDurationMin}m)`
+                            }
+                          </button>
+                        </div>
+                      `
+                  }`
+                : `<div class="row-between" style="flex-wrap:wrap;gap:8px;">
                     <span style="color:var(--muted);font-weight:700;">
-                      ${!connected ? 'Connecting to Host…' : !myCalDone ? 'Step 1: Click "Calibrate My Camera" above.' : 'Waiting for Host to pick a game and start…'}
+                      ${!connected ? 'Connecting to Host…' : !myCalDone ? 'Step 1: Click "Calibrate My Camera" above.' : 'Waiting for Host to start…'}
                     </span>
+                    ${this.onlineModeSummary ? `<span class="pill" style="border-color:var(--gold);color:var(--gold);">${this.onlineModeSummary}</span>` : ''}
                   </div>`
             }
           </div>
@@ -3423,6 +3631,13 @@ export class MotionPartyApp {
       roomInput.value = roomInput.value.replace(/\D/g, '').slice(0, 6)
       this.onlineRoomInput = roomInput.value
     })
+    wrap.querySelectorAll<HTMLElement>('[data-online-mode]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        this.onlineRoomMode = btn.dataset.onlineMode as 'quick' | 'circuit'
+        this.sendOnlineModePreview()
+        this.renderUI()
+      }),
+    )
     wrap.querySelector('[data-act="reroll-nick"]')?.addEventListener('click', () => {
       this.onlinePlaceholderName = generateNickname()
       if (nickInput) {
@@ -3449,10 +3664,38 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="online-cal"]')?.addEventListener('click', () => this.calibrateForOnline())
     wrap.querySelector<HTMLSelectElement>('[data-act="online-game"]')?.addEventListener('change', (e) => {
       this.selectedGame = (e.target as HTMLSelectElement).value as GameId
+      this.sendOnlineModePreview()
       this.renderUI()
     })
     wrap.querySelector<HTMLSelectElement>('[data-act="online-diff"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ difficulty: (e.target as HTMLSelectElement).value as Difficulty })
+    })
+    wrap.querySelector<HTMLInputElement>('[data-act="online-shuffle"]')?.addEventListener('change', (e) => {
+      this.circuitShuffle = (e.target as HTMLInputElement).checked
+    })
+    wrap.querySelectorAll<HTMLInputElement>('[data-online-circuit-game]').forEach((cb) =>
+      cb.addEventListener('change', () => {
+        const id = cb.dataset.onlineCircuitGame as GameId
+        if (cb.checked) this.circuitSelected.add(id)
+        else if (this.circuitSelected.size > 1) this.circuitSelected.delete(id)
+        this.sendOnlineModePreview()
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-online-dur]').forEach((btn) =>
+      btn.addEventListener('click', () => {
+        this.circuitDurationMin = Number(btn.dataset.onlineDur)
+        this.sendOnlineModePreview()
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector('[data-act="online-remove-random"]')?.addEventListener('click', () => {
+      const current = [...this.circuitSelected]
+      const excess = Math.max(0, current.length - Math.floor((this.circuitDurationMin * 60) / CIRCUIT_MIN_PER_GAME_S))
+      const toDrop = shuffle(current, makeRng(newSeed())).slice(0, excess)
+      for (const id of toDrop) this.circuitSelected.delete(id)
+      this.sendOnlineModePreview()
+      this.renderUI()
     })
     wrap.querySelector('[data-act="online-start"]')?.addEventListener('click', () => this.launchOnlineMatch())
 

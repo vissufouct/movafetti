@@ -279,9 +279,13 @@ test('simulator is hidden on / and active on /simulator for both 1P and 2P', asy
   )
 })
 
-test('Online Lobby supports no-login nickname, numeric-only room codes, and ?room invite links', async ({ page }) => {
+test('Online Lobby supports no-login nickname, Single Game/Circuit toggle, numeric-only room codes, and ?room invite links', async ({ page }) => {
   await page.goto('/?room=482915')
   await expect(page.getByRole('heading', { name: /Play Online/i })).toBeVisible()
+  // Host can choose Single Game or Party Circuit before creating the room
+  await expect(page.getByRole('button', { name: 'Create Single Game Room' })).toBeVisible()
+  await page.getByRole('button', { name: 'Party Circuit', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Create Circuit Room' })).toBeVisible()
   // Numeric room code pre-filled from invite link
   const roomInput = page.locator('#mp-room-code')
   await expect(roomInput).toHaveValue('482915')

@@ -191,11 +191,20 @@ export function deserializeCalibration(wc: WireCalibration, targetLane: Lane, fr
   }
 }
 
+export type OnlineCircuitSync = {
+  games: GameId[]
+  index: number
+  totalDurationMin: number
+  perGameMs: number
+  standings: Record<Lane, number>
+}
+
 /** Reliable control messages exchanged over the PeerJS DataChannel. */
 export type OnlineControlMessage =
   | { type: 'hello'; nickname: string; role: 'host' | 'guest' }
   | { type: 'cal'; cal: WireCalibration }
   | { type: 'ready'; ready: boolean }
+  | { type: 'mode-preview'; mode: 'quick' | 'circuit'; summary: string }
   | {
       type: 'start-match'
       gameId: GameId
@@ -205,9 +214,11 @@ export type OnlineControlMessage =
       rhythmMode: RhythmMode
       timeLimitMs?: number
       matchId: string
+      circuit?: OnlineCircuitSync
     }
   | { type: 'pause'; paused: boolean }
-  | { type: 'result'; result: Result }
+  | { type: 'result'; result: Result; standings?: Record<Lane, number> }
+  | { type: 'circuit-done'; standings: Record<Lane, number> }
   | { type: 'rematch' }
   | { type: 'back-to-lobby' }
   | { type: 'ping'; t: number }
