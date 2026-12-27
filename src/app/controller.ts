@@ -36,6 +36,7 @@ import {
   DIFFICULTIES,
   GAME_ORDER,
   LANES,
+  other,
   type Difficulty,
   type FrameInput,
   type Game,
@@ -43,7 +44,21 @@ import {
   type GameInput,
   type Lane,
   type Result,
+  type Track,
 } from '../core/types'
+import {
+  decodeTrackPacket,
+  deserializeCalibration,
+  encodeTrackPacket,
+  formatRoomCode,
+  generateNickname,
+  normalizeRoomCode,
+  remapTrackToLane,
+  resolveNickname,
+  serializeCalibration,
+  type OnlineControlMessage,
+} from '../online/codec'
+import { OnlinePeerSession, type OnlineConnectionState, type OnlineMetrics, type OnlineRole } from '../online/peer'
 import { laserDodgeGame, replayInterruptedCues, validateLaserPractice, type LaserState } from '../games/laser-dodge'
 import { poseCopycatGame, validateCopycatPractice } from '../games/pose-copycat'
 import { poseWallGame, replayCurrentWall, validatePoseWallPractice, type PoseWallState } from '../games/pose-wall'
@@ -66,6 +81,7 @@ import {
   drawGameOverlay,
   drawLiveSkeleton,
   drawReadyOverlay,
+  drawRemoteNeonAvatar,
   drawSetupGuides,
   drawStageBackground,
   ParticleSystem,
@@ -75,6 +91,7 @@ import { gameDiagramSvg } from '../ui/diagrams'
 export type ScreenId =
   | 'home'
   | 'choose'
+  | 'online-lobby'
   | 'tournament-setup'
   | 'tournament-bracket'
   | 'tournament-call'
@@ -154,6 +171,21 @@ export class MotionPartyApp {
   // Active match
   private engine: MatchEngine<unknown, unknown, unknown> | null = null
   private confirmAction: 'restart' | 'leave' | null = null
+
+  // Online Mode (PeerJS P2P Pose-Only — no login, numeric-only room codes)
+  private onlineActive = false
+  private onlinePeer: OnlinePeerSession | null = null
+  private onlineRole: OnlineRole = 'host'
+  private onlineState: OnlineConnectionState = 'idle'
+  private onlineStatusMsg = ''
+  private onlineNickname = ''
+  private onlinePlaceholderName = generateNickname()
+  private onlineRemoteName = ''
+  private onlineRoomInput = ''
+  private onlineRemoteTrack: Track | null = null
+  private onlineRemoteTrackAtMs = -Infinity
+  private onlineMetrics: OnlineMetrics = { rttMs: null, kbPerSec: 0 }
+  private onlineCopied = false
   private cameraDevices: CameraDevice[] = []
   private cameraError: CameraError | null = null
   private providerError: string | null = null
@@ -254,6 +286,23 @@ export class MotionPartyApp {
     this.bindGlobalEvents()
     this.lastOrientation = this.orientationKey()
     this.updatePortraitBanner()
+
+    // Load optional saved online nickname (non-sensitive local preference)
+    try {
+      this.onlineNickname = window.localStorage.getItem('mp_online_nickname') ?? ''
+    } catch {
+      /* ignore */
+    }
+
+    // Support 1-click numeric invite links (?room=482915)
+    if (typeof window !== 'undefined') {
+      const roomParam = new URLSearchParams(window.location.search).get('room')
+      const validCode = roomParam ? normalizeRoomCode(roomParam) : null
+      if (validCode) {
+        this.onlineRoomInput = validCode
+        this.screen = 'online-lobby'
+      }
+    }
 
     // Optional dev/e2e query activation for automated tests (never silently substituted)
     if (__TEST_MODE_ALLOWED__ && typeof window !== 'undefined') {
@@ -509,8 +558,20 @@ export class MotionPartyApp {
     this.renderUI()
   }
 
+  private get isOnline(): boolean {
+    return this.onlineActive && this.onlinePeer !== null
+  }
+
+  private get onlineLocalLane(): Lane {
+    return this.onlineRole === 'host' ? 'P1' : 'P2'
+  }
+
+  private get onlineRemoteLane(): Lane {
+    return other(this.onlineLocalLane)
+  }
+
   private get isSolo(): boolean {
-    return this.playerCount === 1
+    return !this.isOnline && this.playerCount === 1
   }
 
   private get hasCalibrations(): boolean {
@@ -538,6 +599,11 @@ export class MotionPartyApp {
   }
 
   private playerNameForLane(lane: Lane): string {
+    if (this.isOnline) {
+      const me = this.onlineNickname || this.onlinePlaceholderName
+      const remote = this.onlineRemoteName || (this.onlineRemoteLane === 'P1' ? 'Host' : 'Guest')
+      return lane === this.onlineLocalLane ? me : remote
+    }
     if (this.playMode === 'tournament' && this.tournament) {
       const m = getActiveMatch(this.tournament)
       if (m) return lane === 'P1' ? (m.p1 ?? 'P1') : (m.p2 ?? 'P2')
@@ -567,6 +633,16 @@ export class MotionPartyApp {
     this.calSpokeHold = false
     this.calBipCount = 0
     this.calWaitHandMs = 0
+
+    if (this.isOnline) {
+      const myLane = this.onlineLocalLane
+      if (forceAll) delete this.calibrations[myLane]
+      this.calQueue = [myLane]
+      this.calStage = 'calibrating'
+      this.audio.speak(`${this.playerNameForLane(myLane)}, stand relaxed to calibrate.`)
+      this.go('calibrate')
+      return
+    }
 
     if (this.isSolo) {
       if (forceAll) this.calibrations = {}
@@ -668,7 +744,10 @@ export class MotionPartyApp {
     }
   }
 
-  private startMatch(swapCopycat = false) {
+  private startMatch(
+    swapCopycat = false,
+    onlineOverride?: { seed: number; matchId: string; difficulty: Difficulty; lowImpact: boolean; rhythmMode: RhythmMode; timeLimitMs?: number },
+  ) {
     if (!this.hasCalibrations || !this.calibrations.P1) {
       this.startCalibration()
       return
@@ -678,10 +757,10 @@ export class MotionPartyApp {
       P2: this.isSolo ? this.cpuPartner.calibration : this.calibrations.P2!,
     }
     this.cpuPartner.reset()
-    const diff = this.effectiveDifficulty
-    const lowImpact = this.effectiveLowImpact
-    const seed = newSeed()
-    this.currentMatchId = nextMatchId(this.selectedGame)
+    const diff = onlineOverride?.difficulty ?? this.effectiveDifficulty
+    const lowImpact = onlineOverride?.lowImpact ?? this.effectiveLowImpact
+    const seed = onlineOverride?.seed ?? newSeed()
+    this.currentMatchId = onlineOverride?.matchId ?? nextMatchId(this.selectedGame)
     this.lastResult = null
     this.particles.clear()
     this.lastGoodTrackingMs = clock.now()
@@ -690,11 +769,12 @@ export class MotionPartyApp {
 
     let eng: MatchEngine<unknown, unknown, unknown>
     const timeLimitMs =
-      this.playMode === 'circuit' && this.circuit
+      onlineOverride?.timeLimitMs ??
+      (this.playMode === 'circuit' && this.circuit
         ? this.circuit.perGameMs
         : this.playMode === 'tournament' && this.tournament
           ? this.tournament.perGameMs
-          : undefined
+          : undefined)
     switch (this.selectedGame) {
       case 'pose-wall':
         eng = new MatchEngine(poseWallGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
@@ -904,6 +984,28 @@ export class MotionPartyApp {
     this.frameH = raw.height
     this.lastSampleMs = raw.captureMs
     const displayPoses = raw.poses.map((p) => toDisplayPose(p, raw.width, raw.height))
+
+    if (this.isOnline) {
+      const localLane = this.onlineLocalLane
+      const remoteLane = this.onlineRemoteLane
+      const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, true)
+      const localTrack = tracks.P1 ? remapTrackToLane(tracks.P1, localLane, raw.width) : null
+      if (localTrack && this.onlinePeer?.isConnected()) {
+        this.onlinePeer.sendPosePacket(encodeTrackPacket(localTrack, raw.width, raw.height, raw.captureMs), raw.captureMs)
+      }
+      const remoteFresh =
+        this.onlineRemoteTrack && now - this.onlineRemoteTrackAtMs <= 450 ? this.onlineRemoteTrack : null
+      const localFiltered = this.filters[localLane].update(localTrack ?? undefined, raw.captureMs)
+      const remoteFiltered = this.filters[remoteLane].update(remoteFresh ?? undefined, raw.captureMs)
+      const players: Record<Lane, typeof localFiltered> =
+        localLane === 'P1' ? { P1: localFiltered, P2: remoteFiltered } : { P1: remoteFiltered, P2: localFiltered }
+      this.lastFrame = { t: raw.captureMs, frameW: raw.width, frameH: raw.height, players }
+      if (this.screen === 'play' && this.engine) {
+        this.engine.pushSample(raw.captureMs, { frameW: raw.width, frameH: raw.height, players })
+      }
+      return
+    }
+
     const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, this.isSolo)
     const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
     const p2 = this.isSolo
@@ -968,7 +1070,7 @@ export class MotionPartyApp {
       }
 
       const cal = this.calibrators[activeLane]
-      const st = cal.update(this.lastFrame.players[activeLane], now, this.frameW, this.frameH, this.isSolo)
+      const st = cal.update(this.lastFrame.players[activeLane], now, this.frameW, this.frameH, this.isSolo || this.isOnline)
 
       // Voice cue ("Hold still") + rhythmic bips (bip, bip, bip...) as progress climbs
       if (st.phase !== 'done') {
@@ -1003,6 +1105,9 @@ export class MotionPartyApp {
         const res = cal.result(this.frameW, this.frameH)
         if (res) {
           this.calibrations[activeLane] = res
+          if (this.isOnline && activeLane === this.onlineLocalLane) {
+            this.onlinePeer?.sendControl({ type: 'cal', cal: serializeCalibration(res) })
+          }
           if (this.playMode === 'tournament' && this.tournament) {
             const name = this.playerNameForLane(activeLane)
             this.calibratedByName.set(name, res)
@@ -1018,6 +1123,9 @@ export class MotionPartyApp {
           this.calWaitHandMs = 0
           this.audio.speak(`${this.playerNameForLane(activeLane)} ready! ${this.playerNameForLane(nextLane)}, raise your hand to calibrate.`)
           this.renderUI()
+        } else if (this.isOnline) {
+          this.audio.speak('Calibration complete!')
+          this.go('online-lobby')
         } else {
           this.audio.speak('Calibration complete! Hand up to start.')
           this.enterReady()
@@ -1092,19 +1200,27 @@ export class MotionPartyApp {
 
     if (this.screen === 'play' && this.engine) {
       const rep = this.laneTracker.report
-      const trackingOk = Boolean(rep?.ok && now - this.lastSampleMs <= ENGINE_TUNING.gapPauseMs)
+      const trackingOk = this.isOnline
+        ? Boolean(this.lastFrame?.players[this.onlineLocalLane]?.valid && now - this.lastSampleMs <= ENGINE_TUNING.gapPauseMs)
+        : Boolean(rep?.ok && now - this.lastSampleMs <= ENGINE_TUNING.gapPauseMs)
       if (trackingOk) this.lastGoodTrackingMs = now
 
       // Check sustained tracking gap (>250 ms) or lane ambiguity while playing
       if (this.engine.phase === 'playing') {
-        if (rep?.frozen) {
+        if (!this.isOnline && rep?.frozen) {
           this.replayActiveGameCues()
           this.engine.pause('lane-ambiguous', UI.returnToSide)
           this.engine.requestResume(true)
           this.audio.stopMusic()
           this.renderUI()
         } else if (now - this.lastGoodTrackingMs > ENGINE_TUNING.gapPauseMs) {
-          const who = !rep?.lanes.P1.present ? 'P1' : !rep?.lanes.P2.present ? 'P2' : 'Both players'
+          const who = this.isOnline
+            ? this.playerNameForLane(this.onlineLocalLane)
+            : !rep?.lanes.P1.present
+              ? 'P1'
+              : !rep?.lanes.P2.present
+                ? 'P2'
+                : 'Both players'
           this.replayActiveGameCues()
           this.engine.pause('tracking-gap', `${who}: step clearly into your lane.`)
           this.engine.requestResume(true)
@@ -1148,6 +1264,9 @@ export class MotionPartyApp {
 
       if (this.engine.phase === 'finished' && this.engine.result) {
         this.lastResult = this.engine.result
+        if (this.isOnline && this.onlineRole === 'host') {
+          this.onlinePeer?.sendControl({ type: 'result', result: this.engine.result })
+        }
         if (this.playMode === 'circuit' && this.circuit) {
           this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
         } else if (this.playMode === 'tournament' && this.tournament && this.tournamentRecordedMatchId !== this.currentMatchId) {
@@ -1181,6 +1300,15 @@ export class MotionPartyApp {
       this.screen === 'play'
     if (!showStage) return
 
+    const onlineRender =
+      this.isOnline && (this.screen === 'play' || this.screen === 'ready')
+        ? {
+            localLane: this.onlineLocalLane,
+            remoteName: this.playerNameForLane(this.onlineRemoteLane),
+            kbPerSec: this.onlineMetrics.kbPerSec,
+            rttMs: this.onlineMetrics.rttMs,
+          }
+        : undefined
     const rc = {
       ctx: this.stageCtx,
       viewW: this.stageCanvas.width,
@@ -1194,8 +1322,20 @@ export class MotionPartyApp {
       highContrast: this.settings.highContrast,
       particles: this.particles,
       dtS,
+      online: onlineRender,
     }
     const rect = drawStageBackground(rc)
+    if (onlineRender) {
+      drawRemoteNeonAvatar(
+        rc.ctx,
+        rect,
+        this.lastFrame,
+        this.onlineRemoteLane,
+        onlineRender.remoteName,
+        onlineRender.kbPerSec,
+        onlineRender.rttMs,
+      )
+    }
 
     if (this.screen === 'setup') {
       drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
@@ -1481,6 +1621,9 @@ export class MotionPartyApp {
       case 'choose':
         this.renderChoose()
         break
+      case 'online-lobby':
+        this.renderOnlineLobby()
+        break
       case 'tournament-setup':
         this.renderTournamentSetup()
         break
@@ -1545,6 +1688,7 @@ export class MotionPartyApp {
             <button class="btn btn-primary" data-autofocus data-act="quick">Quick Play</button>
             <button class="btn btn-accent" data-act="circuit">Party Circuit</button>
             <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 Tournament</button>
+            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);">🌐 Play Online</button>
             <button class="btn" data-act="how">How to Play</button>
             <button class="btn" data-act="settings">Settings</button>
           </div>
@@ -1589,6 +1733,11 @@ export class MotionPartyApp {
       this.playMode = 'tournament'
       this.playerCount = 2
       this.go('tournament-setup')
+    })
+    wrap.querySelector('[data-act="online"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.playerCount = 2
+      this.go('online-lobby')
     })
     wrap.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
     wrap.querySelector('[data-act="settings"]')?.addEventListener('click', () => this.openSettings())
@@ -2270,7 +2419,9 @@ export class MotionPartyApp {
     overlay.querySelector('[data-act="synth"]')?.addEventListener('click', () => void this.enableSyntheticTestMode())
     overlay.querySelector('[data-act="go-cal"]')?.addEventListener('click', () => this.startCalibration())
     overlay.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
-    overlay.querySelectorAll('[data-act="back"]').forEach((b) => b.addEventListener('click', () => this.go('choose')))
+    overlay.querySelectorAll('[data-act="back"]').forEach((b) =>
+      b.addEventListener('click', () => this.go(this.isOnline ? 'online-lobby' : 'choose')),
+    )
     overlay.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
     })
@@ -2518,8 +2669,16 @@ export class MotionPartyApp {
     const activeTourMatch = inTournament ? getActiveMatch(this.tournament!) : null
     const circuitDone = inCircuit && isCircuitFinished(this.circuit!)
 
-    const p1Title = inTournament && activeTourMatch?.p1 ? activeTourMatch.p1 : 'P1'
-    const p2Title = inTournament && activeTourMatch?.p2 ? activeTourMatch.p2 : 'P2'
+    const p1Title = this.isOnline
+      ? this.playerNameForLane('P1')
+      : inTournament && activeTourMatch?.p1
+        ? activeTourMatch.p1
+        : 'P1'
+    const p2Title = this.isOnline
+      ? this.playerNameForLane('P2')
+      : inTournament && activeTourMatch?.p2
+        ? activeTourMatch.p2
+        : 'P2'
 
     const headline =
       res.winner === 'P1'
@@ -2589,20 +2748,31 @@ export class MotionPartyApp {
 
           <div class="row" style="justify-content:center;margin-top:16px;">
             ${
-              inTournament
-                ? `<button class="btn btn-primary" data-autofocus data-act="next-tournament">${
-                    activeTourMatch && !activeTourMatch.winner && activeTourMatch.gameIndex > 0
-                      ? activeTourMatch.suddenDeath
-                        ? '⚡ Play Sudden Death!'
-                        : `Next Game (${activeTourMatch.gameIndex + 1}/${activeTourMatch.games.length})`
-                      : 'View Tournament Bracket'
-                  }</button>`
-                : inCircuit
-                  ? `<button class="btn btn-primary" data-autofocus data-act="next-circuit">${circuitDone ? 'View Circuit Champions' : 'Next Game'}</button>`
-                  : `<button class="btn btn-primary" data-autofocus data-act="rematch">Rematch</button>`
+              this.isOnline
+                ? this.onlineRole === 'host'
+                  ? `<button class="btn btn-primary" data-autofocus data-act="online-rematch">Rematch</button>
+                     <button class="btn" data-act="online-lobby">Back to Online Room</button>
+                     <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
+                  : `<button class="btn btn-primary" data-autofocus data-act="online-lobby">Back to Online Room</button>
+                     <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
+                : inTournament
+                  ? `<button class="btn btn-primary" data-autofocus data-act="next-tournament">${
+                      activeTourMatch && !activeTourMatch.winner && activeTourMatch.gameIndex > 0
+                        ? activeTourMatch.suddenDeath
+                          ? '⚡ Play Sudden Death!'
+                          : `Next Game (${activeTourMatch.gameIndex + 1}/${activeTourMatch.games.length})`
+                        : 'View Tournament Bracket'
+                    }</button>`
+                  : inCircuit
+                    ? `<button class="btn btn-primary" data-autofocus data-act="next-circuit">${circuitDone ? 'View Circuit Champions' : 'Next Game'}</button>`
+                    : `<button class="btn btn-primary" data-autofocus data-act="rematch">Rematch</button>`
             }
-            <button class="btn" data-act="change-game">Change Game</button>
-            <button class="btn btn-danger" data-act="end">End Session</button>
+            ${
+              this.isOnline
+                ? ''
+                : `<button class="btn" data-act="change-game">Change Game</button>
+                   <button class="btn btn-danger" data-act="end">End Session</button>`
+            }
           </div>
         </div>
       </div>
@@ -2657,6 +2827,15 @@ export class MotionPartyApp {
       this.playMode = 'quick'
       this.go('choose')
     })
+    wrap.querySelector('[data-act="online-rematch"]')?.addEventListener('click', () => {
+      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
+      this.launchOnlineMatch()
+    })
+    wrap.querySelector('[data-act="online-lobby"]')?.addEventListener('click', () => {
+      if (this.onlineRole === 'host') this.onlinePeer?.sendControl({ type: 'back-to-lobby' })
+      this.go('online-lobby')
+    })
+    wrap.querySelector('[data-act="online-leave"]')?.addEventListener('click', () => this.leaveOnlineRoom())
     wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
     this.uiLayer.append(wrap)
   }
@@ -2703,6 +2882,15 @@ export class MotionPartyApp {
       this.enterIntro('auto')
     })
     wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelector('[data-act="online-rematch"]')?.addEventListener('click', () => {
+      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
+      this.launchOnlineMatch()
+    })
+    wrap.querySelector('[data-act="online-lobby"]')?.addEventListener('click', () => {
+      if (this.onlineRole === 'host') this.onlinePeer?.sendControl({ type: 'back-to-lobby' })
+      this.go('online-lobby')
+    })
+    wrap.querySelector('[data-act="online-leave"]')?.addEventListener('click', () => this.leaveOnlineRoom())
     wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
     this.uiLayer.append(wrap)
   }
@@ -2907,7 +3095,372 @@ export class MotionPartyApp {
     }
   }
 
+  // ---- Online Mode (PeerJS P2P Pose-Only — no login, numeric-only room codes) ----
+
+  private ensureOnlinePeer(): OnlinePeerSession {
+    if (!this.onlinePeer) {
+      this.onlinePeer = new OnlinePeerSession({
+        onStateChange: (st, msg) => {
+          this.onlineState = st
+          this.onlineStatusMsg = msg ?? ''
+          if (st === 'connected') {
+            // Exchange nickname and any existing local calibration immediately
+            const nick = this.onlineNickname || this.onlinePlaceholderName
+            this.onlinePeer?.sendControl({ type: 'hello', nickname: nick, role: this.onlineRole })
+            const myCal = this.calibrations[this.onlineLocalLane]
+            if (myCal) {
+              this.onlinePeer?.sendControl({ type: 'cal', cal: serializeCalibration(myCal) })
+            }
+          }
+          if (st === 'waiting' || st === 'error') {
+            this.onlineRemoteTrack = null
+            delete this.calibrations[this.onlineRemoteLane]
+          }
+          if (this.screen === 'online-lobby') this.renderUI()
+        },
+        onControl: (msg) => this.handleOnlineControl(msg),
+        onPosePacket: (bytes) => {
+          const decoded = decodeTrackPacket(bytes, this.onlineRemoteLane, this.frameW, this.frameH)
+          if (decoded) {
+            this.onlineRemoteTrack = decoded
+            this.onlineRemoteTrackAtMs = clock.now()
+          }
+        },
+        onMetrics: (m) => {
+          this.onlineMetrics = m
+          if (this.screen === 'online-lobby') {
+            const el = this.uiLayer.querySelector<HTMLElement>('[data-online-metrics]')
+            if (el) {
+              const ping = m.rttMs !== null ? `${m.rttMs} ms` : '…'
+              el.textContent = `⚡ POSE ONLY · ${m.kbPerSec.toFixed(1)} KB/s · ${ping}`
+            }
+          }
+        },
+      })
+    }
+    return this.onlinePeer
+  }
+
+  private commitNickname(raw: string): string {
+    const resolved = resolveNickname(raw)
+    this.onlineNickname = resolved
+    try {
+      window.localStorage.setItem('mp_online_nickname', resolved)
+    } catch {
+      /* ignore */
+    }
+    return resolved
+  }
+
+  private createOnlineRoom(rawNickname: string) {
+    this.commitNickname(rawNickname)
+    this.onlineActive = true
+    this.onlineRole = 'host'
+    this.onlineRemoteName = ''
+    this.onlineRemoteTrack = null
+    this.onlineCopied = false
+    this.calibrations = {}
+    const peer = this.ensureOnlinePeer()
+    peer.createRoom()
+    this.renderUI()
+  }
+
+  private joinOnlineRoom(rawNickname: string, rawCode: string) {
+    this.commitNickname(rawNickname)
+    const code = normalizeRoomCode(rawCode)
+    if (!code) {
+      this.onlineState = 'error'
+      this.onlineStatusMsg = 'Enter a 6-digit room number (digits only, e.g. 482915).'
+      this.renderUI()
+      return
+    }
+    this.onlineRoomInput = code
+    this.onlineActive = true
+    this.onlineRole = 'guest'
+    this.onlineRemoteName = ''
+    this.onlineRemoteTrack = null
+    this.calibrations = {}
+    const peer = this.ensureOnlinePeer()
+    peer.joinRoom(code)
+    this.renderUI()
+  }
+
+  private leaveOnlineRoom() {
+    this.onlinePeer?.close()
+    this.onlinePeer = null
+    this.onlineActive = false
+    this.onlineState = 'idle'
+    this.onlineStatusMsg = ''
+    this.onlineRemoteName = ''
+    this.onlineRemoteTrack = null
+    this.onlineMetrics = { rttMs: null, kbPerSec: 0 }
+    this.calibrations = {}
+    this.engine = null
+    this.audio.stopMusic()
+    this.go('home')
+  }
+
+  private handleOnlineControl(msg: OnlineControlMessage) {
+    switch (msg.type) {
+      case 'hello':
+        this.onlineRemoteName = msg.nickname
+        if (this.screen === 'online-lobby') this.renderUI()
+        break
+      case 'cal':
+        this.calibrations[this.onlineRemoteLane] = deserializeCalibration(
+          msg.cal,
+          this.onlineRemoteLane,
+          this.frameW,
+          this.frameH,
+        )
+        if (this.screen === 'online-lobby') this.renderUI()
+        break
+      case 'start-match':
+        this.selectedGame = msg.gameId
+        this.rhythmMode = msg.rhythmMode
+        this.startMatch(false, {
+          seed: msg.seed,
+          matchId: msg.matchId,
+          difficulty: msg.difficulty,
+          lowImpact: msg.lowImpact,
+          rhythmMode: msg.rhythmMode,
+          timeLimitMs: msg.timeLimitMs,
+        })
+        break
+      case 'result':
+        if (this.onlineRole === 'guest') {
+          this.lastResult = msg.result
+          this.audio.stopMusic()
+          this.go('result')
+        }
+        break
+      case 'back-to-lobby':
+        this.engine = null
+        this.audio.stopMusic()
+        this.go('online-lobby')
+        break
+      case 'pause':
+        if (this.engine) {
+          if (msg.paused) this.pauseMatch('manual', 'Opponent paused the match.')
+          else this.resumeMatch()
+        }
+        break
+    }
+  }
+
+  private calibrateForOnline() {
+    if (!this.camera.isActive && !this.synthetic) {
+      this.go('setup')
+      return
+    }
+    this.startCalibration(true)
+  }
+
+  private launchOnlineMatch() {
+    if (!this.isOnline || this.onlineRole !== 'host') return
+    if (!this.onlinePeer?.isConnected()) return
+    if (!this.calibrations.P1 || !this.calibrations.P2) return
+    const seed = newSeed()
+    const matchId = nextMatchId(this.selectedGame)
+    const difficulty = this.settings.difficulty
+    const lowImpact = this.settings.lowImpact
+    const rhythmMode = this.rhythmMode
+    this.onlinePeer.sendControl({
+      type: 'start-match',
+      gameId: this.selectedGame,
+      seed,
+      difficulty,
+      lowImpact,
+      rhythmMode,
+      matchId,
+    })
+    this.startMatch(this.copycatSwapStarter, { seed, matchId, difficulty, lowImpact, rhythmMode })
+  }
+
+  private renderOnlineLobby() {
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    const inRoom = this.onlineActive && (this.onlineState === 'creating' || this.onlineState === 'waiting' || this.onlineState === 'joining' || this.onlineState === 'connected')
+    const connected = this.onlineState === 'connected'
+    const code = this.onlinePeer?.roomCode ?? ''
+    const myLane = this.onlineLocalLane
+    const remoteLane = this.onlineRemoteLane
+    const myCalDone = Boolean(this.calibrations[myLane])
+    const remoteCalDone = Boolean(this.calibrations[remoteLane])
+    const myName = this.onlineNickname || this.onlinePlaceholderName
+    const remoteName = this.onlineRemoteName || (remoteLane === 'P1' ? 'Host' : 'Player 2')
+    const canStart = this.onlineRole === 'host' && connected && myCalDone && remoteCalDone
+    const pingStr = this.onlineMetrics.rttMs !== null ? `${this.onlineMetrics.rttMs} ms` : '…'
+
+    wrap.innerHTML = `
+      <div class="container" style="max-width:880px;padding-top:20px;">
+        <div class="row-between" style="margin-bottom:14px;">
+          <div>
+            <h1 class="display-title" style="margin:0;font-size:32px;">🌐 Play Online <span class="pill" style="font-size:12px;vertical-align:middle;">POSE ONLY · ULTRA LOW DATA</span></h1>
+            <p style="margin:4px 0 0;color:var(--muted);font-size:14px;">No login needed. Only compact movement joints (~1.5 KB/s) are sent peer-to-peer—never your webcam video.</p>
+          </div>
+          <button class="btn" data-act="back-home">${inRoom ? 'Leave Room' : '← Home'}</button>
+        </div>
+
+        ${
+          !inRoom
+            ? `
+          <div class="panel" style="margin-bottom:16px;">
+            <label style="display:block;font-weight:800;margin-bottom:6px;" for="mp-nickname">Your Nickname (optional)</label>
+            <div class="row">
+              <input id="mp-nickname" class="text-input" type="text" maxlength="18"
+                value="${this.onlineNickname.replace(/"/g, '&quot;')}"
+                placeholder="Leave blank for ${this.onlinePlaceholderName}"
+                style="flex:1;min-width:200px;padding:10px 14px;border-radius:10px;border:1.5px solid rgba(148,163,184,0.35);background:#0b1222;color:#f8fafc;font-size:16px;font-weight:700;" />
+              <button class="btn" type="button" data-act="reroll-nick">🎲 Random</button>
+            </div>
+          </div>
+
+          ${
+            this.onlineState === 'error' && this.onlineStatusMsg
+              ? `<div class="panel" role="alert" style="border-color:var(--danger);background:rgba(255,51,85,0.12);margin-bottom:16px;">
+                  <strong>${this.onlineStatusMsg}</strong>
+                </div>`
+              : ''
+          }
+
+          <div class="name-cards" style="margin:0;">
+            <div class="panel" style="border-color:var(--p1);text-align:center;">
+              <h2 class="display-title" style="margin:0 0 6px;color:var(--p1);">Host a Room</h2>
+              <p style="color:var(--muted);font-size:14px;margin:0 0 16px;">Generate a simple 6-digit room number and share it with a friend.</p>
+              <button class="btn btn-primary" data-autofocus data-act="create-room" style="width:100%;">Create Room</button>
+            </div>
+
+            <div class="panel" style="border-color:var(--p2);text-align:center;">
+              <h2 class="display-title" style="margin:0 0 6px;color:var(--p2);">Join a Room</h2>
+              <p style="color:var(--muted);font-size:14px;margin:0 0 10px;">Enter the 6-digit number from the host.</p>
+              <div class="row" style="justify-content:center;">
+                <input id="mp-room-code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="7"
+                  value="${this.onlineRoomInput}"
+                  placeholder="482915"
+                  aria-label="6-digit room number"
+                  style="width:165px;text-align:center;letter-spacing:0.18em;padding:10px 12px;border-radius:10px;border:1.5px solid var(--p2);background:#0b1222;color:#f8fafc;font-size:20px;font-weight:900;" />
+                <button class="btn btn-accent" data-act="join-room">Join</button>
+              </div>
+            </div>
+          </div>
+        `
+            : `
+          <div class="panel" style="border-color:var(--gold);margin-bottom:14px;">
+            <div class="row-between" style="flex-wrap:wrap;gap:12px;">
+              <div>
+                <div style="font-size:12px;font-weight:800;color:var(--muted);letter-spacing:0.08em;">ROOM NUMBER</div>
+                <div class="display-title" data-testid="online-room-code" style="font-size:34px;color:var(--gold);letter-spacing:0.14em;">${formatRoomCode(code)}</div>
+              </div>
+              <div class="row">
+                <span class="pill" data-online-metrics style="border-color:var(--p1);">${
+                  connected ? `⚡ POSE ONLY · ${this.onlineMetrics.kbPerSec.toFixed(1)} KB/s · ${pingStr}` : this.onlineStatusMsg || 'Connecting…'
+                }</span>
+                <button class="btn" data-act="copy-link">${this.onlineCopied ? '✓ Link Copied!' : '📋 Copy Invite Link'}</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="name-cards" style="margin:0 0 14px;">
+            <div class="name-card ${myLane === 'P1' ? 'p1' : 'p2'}">
+              <div style="font-size:12px;font-weight:900;color:${myLane === 'P1' ? 'var(--p1)' : 'var(--p2)'};">${myLane} · YOU (${this.onlineRole.toUpperCase()})</div>
+              <div class="display-title" style="font-size:24px;margin:4px 0;">${myName}</div>
+              <div style="font-size:13px;color:${myCalDone ? '#34d399' : 'var(--gold)'};font-weight:800;margin-bottom:10px;">
+                ${myCalDone ? '✓ Camera Calibrated & Ready' : '⚠ Calibration needed before match'}
+              </div>
+              <button class="btn ${myCalDone ? '' : 'btn-primary'}" data-act="online-cal">${myCalDone ? 'Recalibrate Camera' : 'Calibrate My Camera'}</button>
+            </div>
+
+            <div class="name-card ${remoteLane === 'P1' ? 'p1' : 'p2'}">
+              <div style="font-size:12px;font-weight:900;color:${remoteLane === 'P1' ? 'var(--p1)' : 'var(--p2)'};">${remoteLane} · OPPONENT (${this.onlineRole === 'host' ? 'GUEST' : 'HOST'})</div>
+              <div class="display-title" style="font-size:24px;margin:4px 0;">${connected ? remoteName : 'Waiting to join…'}</div>
+              <div style="font-size:13px;color:${!connected ? 'var(--muted)' : remoteCalDone ? '#34d399' : 'var(--gold)'};font-weight:800;">
+                ${!connected ? `Share room number ${formatRoomCode(code)}` : remoteCalDone ? '✓ Calibrated & Ready (Neon Avatar)' : '⏳ Opponent is calibrating…'}
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            ${
+              this.onlineRole === 'host'
+                ? `<div class="row-between" style="flex-wrap:wrap;gap:12px;">
+                    <div class="row" style="flex-wrap:wrap;gap:10px;">
+                      <label style="font-weight:800;">Game
+                        <select data-act="online-game" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
+                          ${GAME_ORDER.map((id) => `<option value="${id}" ${id === this.selectedGame ? 'selected' : ''}>${GAMES[id].title}</option>`).join('')}
+                        </select>
+                      </label>
+                      <label style="font-weight:800;">Difficulty
+                        <select data-act="online-diff" style="margin-left:6px;padding:8px 12px;border-radius:8px;background:#0b1222;color:#f8fafc;border:1.5px solid rgba(148,163,184,0.35);font-weight:700;">
+                          ${DIFFICULTIES.map((d) => `<option value="${d}" ${d === this.settings.difficulty ? 'selected' : ''}>${d[0].toUpperCase() + d.slice(1)}</option>`).join('')}
+                        </select>
+                      </label>
+                    </div>
+                    <button class="btn btn-primary" data-autofocus data-act="online-start" ${canStart ? '' : 'disabled'}>
+                      ${!connected ? 'Waiting for Opponent…' : !myCalDone || !remoteCalDone ? 'Both Players Must Calibrate' : `▶ Start ${GAMES[this.selectedGame].title}`}
+                    </button>
+                  </div>`
+                : `<div class="row-between">
+                    <span style="color:var(--muted);font-weight:700;">
+                      ${!connected ? 'Connecting to Host…' : !myCalDone ? 'Step 1: Click "Calibrate My Camera" above.' : 'Waiting for Host to pick a game and start…'}
+                    </span>
+                  </div>`
+            }
+          </div>
+        `
+        }
+      </div>
+    `
+
+    wrap.querySelector('[data-act="back-home"]')?.addEventListener('click', () => {
+      if (inRoom) this.leaveOnlineRoom()
+      else this.go('home')
+    })
+
+    const nickInput = wrap.querySelector<HTMLInputElement>('#mp-nickname')
+    const roomInput = wrap.querySelector<HTMLInputElement>('#mp-room-code')
+    roomInput?.addEventListener('input', () => {
+      roomInput.value = roomInput.value.replace(/\D/g, '').slice(0, 6)
+      this.onlineRoomInput = roomInput.value
+    })
+    wrap.querySelector('[data-act="reroll-nick"]')?.addEventListener('click', () => {
+      this.onlinePlaceholderName = generateNickname()
+      if (nickInput) {
+        nickInput.value = this.onlinePlaceholderName
+        this.onlineNickname = this.onlinePlaceholderName
+      }
+    })
+    wrap.querySelector('[data-act="create-room"]')?.addEventListener('click', () => {
+      this.createOnlineRoom(nickInput?.value ?? this.onlineNickname)
+    })
+    wrap.querySelector('[data-act="join-room"]')?.addEventListener('click', () => {
+      this.joinOnlineRoom(nickInput?.value ?? this.onlineNickname, roomInput?.value ?? this.onlineRoomInput)
+    })
+    wrap.querySelector('[data-act="copy-link"]')?.addEventListener('click', () => {
+      const url = `${window.location.origin}${window.location.pathname}?room=${code}`
+      void navigator.clipboard?.writeText(url)
+      this.onlineCopied = true
+      this.renderUI()
+      window.setTimeout(() => {
+        this.onlineCopied = false
+        if (this.screen === 'online-lobby') this.renderUI()
+      }, 2200)
+    })
+    wrap.querySelector('[data-act="online-cal"]')?.addEventListener('click', () => this.calibrateForOnline())
+    wrap.querySelector<HTMLSelectElement>('[data-act="online-game"]')?.addEventListener('change', (e) => {
+      this.selectedGame = (e.target as HTMLSelectElement).value as GameId
+      this.renderUI()
+    })
+    wrap.querySelector<HTMLSelectElement>('[data-act="online-diff"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ difficulty: (e.target as HTMLSelectElement).value as Difficulty })
+    })
+    wrap.querySelector('[data-act="online-start"]')?.addEventListener('click', () => this.launchOnlineMatch())
+
+    this.uiLayer.append(wrap)
+  }
+
   dispose() {
+    this.onlinePeer?.close()
     this.clearCircuitAutoNext()
     if (this.rafId !== null) cancelAnimationFrame(this.rafId)
     if (this.idleCheckTimer !== null) clearInterval(this.idleCheckTimer)

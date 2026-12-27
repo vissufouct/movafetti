@@ -80,6 +80,13 @@ export class ParticleSystem {
   }
 }
 
+export type OnlineRenderInfo = {
+  localLane: Lane
+  remoteName: string
+  kbPerSec: number
+  rttMs: number | null
+}
+
 export type RenderContext = {
   ctx: CanvasRenderingContext2D
   viewW: number
@@ -93,11 +100,12 @@ export type RenderContext = {
   highContrast: boolean
   particles: ParticleSystem
   dtS: number
+  online?: OnlineRenderInfo
 }
 
 /** Draw the mirrored contain-fit live camera video (or synthetic studio backdrop in test mode). */
 export function drawStageBackground(rc: RenderContext): ContentRect {
-  const { ctx, viewW, viewH, video, isTestMode, frameW, frameH } = rc
+  const { ctx, viewW, viewH, video, isTestMode, frameW, frameH, online } = rc
   ctx.fillStyle = '#020617'
   ctx.fillRect(0, 0, viewW, viewH)
 
@@ -106,6 +114,67 @@ export function drawStageBackground(rc: RenderContext): ContentRect {
   ctx.beginPath()
   ctx.rect(rect.x, rect.y, rect.w, rect.h)
   ctx.clip()
+
+  if (online) {
+    // Online split-screen: local webcam centered in localLane half, dark neon cyber-grid in remoteLane half
+    const halfW = rect.w / 2
+    const localX = online.localLane === 'P1' ? rect.x : rect.x + halfW
+    const remoteX = online.localLane === 'P1' ? rect.x + halfW : rect.x
+
+    // 1. Local lane (mirrored webcam cropped to centre 50% so player stands centered in front of camera)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(localX, rect.y, halfW, rect.h)
+    ctx.clip()
+    if (!isTestMode && video && video.readyState >= 2 && video.videoWidth > 0) {
+      const vw = video.videoWidth
+      const vh = video.videoHeight
+      const sx = vw * 0.25
+      const sw = vw * 0.5
+      ctx.translate(localX + halfW, rect.y)
+      ctx.scale(-1, 1)
+      ctx.drawImage(video, sx, 0, sw, vh, 0, 0, halfW, rect.h)
+    } else {
+      const grad = ctx.createLinearGradient(localX, rect.y, localX, rect.y + rect.h)
+      grad.addColorStop(0, '#0f172a')
+      grad.addColorStop(1, '#1e293b')
+      ctx.fillStyle = grad
+      ctx.fillRect(localX, rect.y, halfW, rect.h)
+    }
+    ctx.restore()
+
+    // 2. Remote lane (dark neon cyber-grid, zero video transmitted)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(remoteX, rect.y, halfW, rect.h)
+    ctx.clip()
+    const rGrad = ctx.createLinearGradient(remoteX, rect.y, remoteX, rect.y + rect.h)
+    rGrad.addColorStop(0, '#080d1a')
+    rGrad.addColorStop(0.7, '#130f26')
+    rGrad.addColorStop(1, '#1e1033')
+    ctx.fillStyle = rGrad
+    ctx.fillRect(remoteX, rect.y, halfW, rect.h)
+    const remoteColor = online.localLane === 'P1' ? 'rgba(255,138,31,0.14)' : 'rgba(34,229,255,0.14)'
+    ctx.strokeStyle = remoteColor
+    ctx.lineWidth = 1
+    const step = Math.max(24, 48 * rect.scale)
+    for (let x = remoteX; x < remoteX + halfW; x += step) {
+      ctx.beginPath()
+      ctx.moveTo(x, rect.y)
+      ctx.lineTo(x, rect.y + rect.h)
+      ctx.stroke()
+    }
+    for (let y = rect.y; y < rect.y + rect.h; y += step) {
+      ctx.beginPath()
+      ctx.moveTo(remoteX, y)
+      ctx.lineTo(remoteX + halfW, y)
+      ctx.stroke()
+    }
+    ctx.restore()
+
+    ctx.restore()
+    return rect
+  }
 
   if (!isTestMode && video && video.readyState >= 2 && video.videoWidth > 0) {
     // Mirror horizontally once in display space
@@ -139,6 +208,143 @@ export function drawStageBackground(rc: RenderContext): ContentRect {
 
   ctx.restore()
   return rect
+}
+
+/**
+ * Draw the remote online opponent as a sleek glowing Neon Visor Avatar driven
+ * purely by their 60-byte pose stream, plus a compact low-data telemetry badge.
+ */
+export function drawRemoteNeonAvatar(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  frame: FrameInput | null,
+  remoteLane: Lane,
+  remoteName: string,
+  kbPerSec: number,
+  rttMs: number | null,
+) {
+  const color = remoteLane === 'P1' ? P1_COLOR : P2_COLOR
+  const pf = frame?.players[remoteLane]
+  const halfW = rect.w / 2
+  const laneX = remoteLane === 'P1' ? rect.x : rect.x + halfW
+
+  ctx.save()
+  if (pf && pf.valid) {
+    const pt = (k: JointName) => {
+      const j = pf.display[k]
+      return j.ok ? toScreen(rect, { x: j.x, y: j.y }) : null
+    }
+    const nose = pt('nose')
+    const lSh = pt('lShoulder')
+    const rSh = pt('rShoulder')
+    const lHip = pt('lHip')
+    const rHip = pt('rHip')
+    const lEl = pt('lElbow')
+    const rEl = pt('rElbow')
+    const lWr = pt('lWrist')
+    const rWr = pt('rWrist')
+    const lKn = pt('lKnee')
+    const rKn = pt('rKnee')
+    const lAn = pt('lAnkle')
+    const rAn = pt('rAnkle')
+
+    const limbW = Math.max(6, Math.round(rect.h * 0.015))
+    ctx.shadowColor = color
+    ctx.shadowBlur = 18
+    ctx.strokeStyle = color
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+
+    // Glowing torso polygon
+    if (lSh && rSh && lHip && rHip) {
+      ctx.fillStyle = remoteLane === 'P1' ? 'rgba(34, 229, 255, 0.24)' : 'rgba(255, 138, 31, 0.24)'
+      ctx.lineWidth = Math.max(4, limbW * 0.65)
+      ctx.beginPath()
+      ctx.moveTo(lSh.x, lSh.y)
+      ctx.lineTo(rSh.x, rSh.y)
+      ctx.lineTo(rHip.x, rHip.y)
+      ctx.lineTo(lHip.x, lHip.y)
+      ctx.closePath()
+      ctx.fill()
+      ctx.stroke()
+    }
+
+    // Limbs
+    ctx.lineWidth = limbW
+    const segs: [ReturnType<typeof pt>, ReturnType<typeof pt>][] = [
+      [lSh, lEl], [lEl, lWr],
+      [rSh, rEl], [rEl, rWr],
+      [lHip, lKn], [lKn, lAn],
+      [rHip, rKn], [rKn, rAn],
+    ]
+    for (const [a, b] of segs) {
+      if (!a || !b) continue
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, b.y)
+      ctx.stroke()
+    }
+
+    // Glowing hands & feet nodes
+    ctx.fillStyle = '#ffffff'
+    for (const end of [lWr, rWr, lAn, rAn]) {
+      if (!end) continue
+      ctx.beginPath()
+      ctx.arc(end.x, end.y, limbW * 0.65, 0, Math.PI * 2)
+      ctx.fill()
+    }
+
+    // Head + gold visor
+    if (nose) {
+      const shSpan = lSh && rSh ? Math.hypot(rSh.x - lSh.x, rSh.y - lSh.y) : rect.h * 0.1
+      const headR = Math.max(14, Math.min(rect.h * 0.065, shSpan * 0.42))
+      ctx.fillStyle = remoteLane === 'P1' ? 'rgba(34, 229, 255, 0.32)' : 'rgba(255, 138, 31, 0.32)'
+      ctx.lineWidth = Math.max(4, limbW * 0.55)
+      ctx.beginPath()
+      ctx.arc(nose.x, nose.y, headR, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.stroke()
+
+      // Gold arcade visor
+      ctx.shadowColor = GOLD
+      ctx.shadowBlur = 10
+      ctx.fillStyle = GOLD
+      ctx.beginPath()
+      ctx.roundRect(nose.x - headR * 0.62, nose.y - headR * 0.22, headR * 1.24, headR * 0.38, headR * 0.18)
+      ctx.fill()
+    }
+  } else {
+    // Waiting for remote pose signal
+    ctx.fillStyle = 'rgba(248,250,252,0.55)'
+    ctx.font = `700 ${Math.max(14, Math.round(rect.h * 0.025))}px system-ui, sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(`Waiting for ${remoteName}'s pose…`, laneX + halfW / 2, rect.y + rect.h * 0.5)
+  }
+
+  // Bottom-corner low-data status badge
+  const fontSize = Math.max(11, Math.round(rect.h * 0.02))
+  ctx.shadowBlur = 0
+  ctx.font = `800 ${fontSize}px system-ui, sans-serif`
+  const pingStr = rttMs !== null ? `${rttMs} ms` : '…'
+  const label = `⚡ ${remoteName} · POSE ONLY · ${kbPerSec.toFixed(1)} KB/s · ${pingStr}`
+  const padX = Math.round(fontSize * 0.9)
+  const pillW = ctx.measureText(label).width + padX * 2
+  const pillH = Math.round(fontSize * 2.05)
+  const px = laneX + halfW - pillW - Math.round(rect.w * 0.015)
+  const py = rect.y + rect.h - pillH - Math.round(rect.h * 0.02)
+  ctx.fillStyle = 'rgba(8, 13, 24, 0.85)'
+  ctx.strokeStyle = color
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.roundRect(px, py, pillW, pillH, pillH / 2)
+  ctx.fill()
+  ctx.stroke()
+  ctx.fillStyle = '#f8fafc'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(label, px + pillW / 2, py + pillH / 2)
+  ctx.restore()
 }
 
 /** Draw the centre lane divider line inside the content rectangle. */
