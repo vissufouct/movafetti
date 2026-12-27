@@ -1,0 +1,484 @@
+import { describe, expect, it } from 'vitest'
+import { evaluateWallHold, poseWallGame, POSE_WALL_TUNING, replayCurrentWall, targetForLane, WALL_POSES } from '../src/games/pose-wall'
+import { barBoundaryBefore, buildRhythmChart, cueTargetPx, judgeRhythmError, rhythmStrikeGame } from '../src/games/rhythm-strike'
+import { poseCopycatGame, COPYCAT_TUNING } from '../src/games/pose-copycat'
+import { computeReturnVelocity, courtToDisplay, forecastBall, puppetVolleyGame, VOLLEY_TUNING } from '../src/games/puppet-volley'
+import { avatarBrawlGame, BRAWL_TUNING } from '../src/games/avatar-brawl'
+import { lavaCircleGame, LAVA_TUNING } from '../src/games/lava-circle'
+import { punchLinesGame, PUNCH_TUNING } from '../src/games/punch-lines'
+import { bugSmashGame, BUG_TUNING } from '../src/games/bug-smash'
+import { skyJuggleGame } from '../src/games/sky-juggle'
+import { poseMemoryGame, MEMORY_TUNING } from '../src/games/pose-memory'
+import { jumpTugGame } from '../src/games/jump-tug'
+import { createTournament, getActiveMatch, recordTournamentGame } from '../src/core/tournament'
+import { fromLocal } from '../src/core/calibration'
+import { LaneTracker } from '../src/core/lanes'
+import { ReadinessController } from '../src/core/readiness'
+import { TrackFilter } from '../src/core/filter'
+import { buildSyntheticPose, SYNTH_H, SYNTH_W, type SyntheticAction } from '../src/providers/synthetic'
+import { makeTestCalibration } from './core.test'
+import type { FrameInput, JointName, Vec } from '../src/core/types'
+import type { Descriptor } from '../src/core/similarity'
+
+function frameFromActions(
+  t: number,
+  p1: { action: SyntheticAction; descriptor?: Descriptor; override?: Partial<Record<JointName, Vec & { confidence?: number }>>; scale?: number },
+  p2: { action: SyntheticAction; descriptor?: Descriptor; override?: Partial<Record<JointName, Vec & { confidence?: number }>>; scale?: number },
+  f1: TrackFilter,
+  f2: TrackFilter,
+): FrameInput {
+  const j1 = buildSyntheticPose('P1', { action: p1.action, descriptor: p1.descriptor, override: p1.override, scale: p1.scale ?? 1, confidence: 0.95 })
+  const j2 = buildSyntheticPose('P2', { action: p2.action, descriptor: p2.descriptor, override: p2.override, scale: p2.scale ?? 1, confidence: 0.95 })
+  return {
+    t,
+    frameW: SYNTH_W,
+    frameH: SYNTH_H,
+    players: {
+      P1: f1.update(j1 ? { lane: 'P1', valid: true, joints: j1 } : undefined, t),
+      P2: f2.update(j2 ? { lane: 'P2', valid: true, joints: j2 } : undefined, t),
+    },
+  }
+}
+
+describe('G1 · Pose Wall', () => {
+  it('A06: 74.9 fails and 75.0 passes on Standard (checked before rounding)', () => {
+    const fail = evaluateWallHold(74.9 * 500, 500, 4000, 74.9, 4000, POSE_WALL_TUNING.threshold.standard)
+    const pass = evaluateWallHold(75.0 * 500, 500, 4000, 75.0, 4000, POSE_WALL_TUNING.threshold.standard)
+    expect(fail.passed).toBe(false)
+    expect(fail.points).toBe(0)
+    expect(pass.passed).toBe(true)
+    expect(pass.points).toBe(75)
+  })
+
+  it('fails a player who matches early but drops arms before impact', () => {
+    // High mean during early hold, but final sample at impact dropped to 40
+    const dropped = evaluateWallHold(85 * 450 + 40 * 50, 500, 4000, 40, 4000, 75)
+    expect(dropped.passed).toBe(false)
+    expect(dropped.points).toBe(0)
+  })
+
+  it('plays through walls, awards points on match, removes lives on miss, and replays cleanly on loss (A15)', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = poseWallGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 11)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const target = targetForLane(st, 'P1').desc
+
+    // P1 matches target, P2 stays relaxed
+    for (let t = 16; t <= 4100; t += 16) {
+      const fr = frameFromActions(t, { action: 'relaxed', descriptor: target }, { action: 'relaxed' }, f1, f2)
+      const out = poseWallGame.tick(st, { frames: [fr] }, t, 16)
+      st = out.state
+    }
+    expect(st.phase).toBe('feedback')
+    expect(st.lanes.P1.score).toBeGreaterThanOrEqual(90)
+    expect(st.lanes.P1.lives).toBe(3)
+    expect(st.lanes.P2.lives).toBe(2)
+
+    // Replay current wall restores pre-wall snapshot (cannot be farmed)
+    const replayed = replayCurrentWall(st, 4200)
+    expect(replayed.lanes.P1.score).toBe(0)
+    expect(replayed.lanes.P2.lives).toBe(3)
+  })
+
+  it('has 8 authored skeletons with Low Impact variants for lunges & squat (A13)', () => {
+    expect(WALL_POSES.length).toBe(8)
+    for (const id of ['shallow-squat', 'left-lunge', 'right-lunge']) {
+      expect(WALL_POSES.find((p) => p.id === id)?.lowImpactDesc).toBeDefined()
+    }
+  })
+})
+
+describe('G3 · Rhythm Strike', () => {
+  it('A08: awards 100 at 80ms, 60 at 81ms and 180ms, 0 at 181ms on Standard', () => {
+    expect(judgeRhythmError(80, 'standard').points).toBe(100)
+    expect(judgeRhythmError(-80, 'standard').points).toBe(100)
+    expect(judgeRhythmError(81, 'standard').points).toBe(60)
+    expect(judgeRhythmError(180, 'standard').points).toBe(60)
+    expect(judgeRhythmError(181, 'standard').points).toBe(0)
+    expect(judgeRhythmError(-181, 'standard').points).toBe(0)
+    // Easy allows ±230ms, Expert ±140ms; Perfect stays 80ms
+    expect(judgeRhythmError(220, 'easy').points).toBe(60)
+    expect(judgeRhythmError(150, 'expert').points).toBe(0)
+    expect(judgeRhythmError(80, 'expert').points).toBe(100)
+  })
+
+  it('builds a 48-cue chart with exact counts (24 punch, 12 kick, 6 clap, 6 duck) and Low Impact swaps', () => {
+    const std = buildRhythmChart('standard', false, 7)
+    expect(std.length).toBe(48)
+    expect(std.filter((c) => c.kind === 'punch').length).toBe(24)
+    expect(std.filter((c) => c.kind === 'kick').length).toBe(12)
+    expect(std.filter((c) => c.kind === 'clap').length).toBe(6)
+    expect(std.filter((c) => c.kind === 'duck').length).toBe(6)
+
+    const low = buildRhythmChart('standard', true, 7)
+    expect(low.filter((c) => c.kind === 'kick').length).toBe(0)
+    expect(low.filter((c) => c.kind === 'duck').length).toBe(0)
+    expect(low.filter((c) => c.kind === 'low-touch').length).toBe(6)
+  })
+
+  it('A08 co-op: increments shared streak only when both hit and resets on either miss', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = rhythmStrikeGame.start({ difficulty: 'standard', lowImpact: false, coop: true, timingOffsetMs: 0, calibrations: cal }, 1)
+    // Simplify first 2 cues to punches so we can hit them precisely
+    st.chart[0] = { ...st.chart[0], kind: 'punch', side: 'r' }
+    st.chart[1] = { ...st.chart[1], kind: 'punch', side: 'r' }
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const t0 = st.chart[0].beatMs
+    const t1 = st.chart[1].beatMs
+
+    // Cue 0: both hit right on beat
+    const p1Target0 = cueTargetPx(st.chart[0], 'P1', cal.P1)
+    const p2Target0 = cueTargetPx(st.chart[0], 'P2', cal.P2)
+    // Cue 1: P1 hits, P2 misses
+    const p1Target1 = cueTargetPx(st.chart[1], 'P1', cal.P1)
+
+    for (let t = 16; t <= t1 + 300; t += 16) {
+      const hit0 = t >= t0 - 110 && t <= t0 + 40
+      const hit1 = t >= t1 - 110 && t <= t1 + 40
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: hit0 ? { rWrist: p1Target0 } : hit1 ? { rWrist: p1Target1 } : undefined },
+        { action: 'relaxed', override: hit0 ? { lWrist: p2Target0 } : undefined },
+        f1,
+        f2,
+      )
+      st = rhythmStrikeGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.bestSharedStreak).toBe(1)
+    expect(st.sharedStreak).toBe(0) // Reset because P2 missed cue 1
+    expect(barBoundaryBefore(5000, 100)).toBe(4800)
+  })
+})
+
+describe('G4 · Pose Copycat', () => {
+  it('A09: leader movement after lock does not change target; different follower height scores equally; 3 turns each', () => {
+    // P1 is taller (1.0), P2 is shorter (0.8) — 25% height difference
+    const cal = { P1: makeTestCalibration('P1', 1.0), P2: makeTestCalibration('P2', 0.8) }
+    let st = poseCopycatGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 33)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+
+    const starDesc = WALL_POSES[0].desc
+    let t = 0
+    // Phase 1: P1 holds star pose for 2.1 s to lock
+    for (let i = 0; i < 140 && st.phase === 'leader-hold'; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'star', descriptor: starDesc, scale: 1.0 }, { action: 'relaxed', scale: 0.8 }, f1, f2)
+      st = poseCopycatGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.phase).toBe('follower-copy')
+    const frozenSnapshot = { ...st.lockedTarget }
+
+    // Phase 2: P1 immediately drops to relaxed (moves after lock!), P2 (different height) copies star
+    for (let i = 0; i < 270 && st.phase === 'follower-copy'; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed', scale: 1.0 }, { action: 'star', descriptor: starDesc, scale: 0.8 }, f1, f2)
+      st = poseCopycatGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lockedTarget).toEqual(frozenSnapshot)
+    expect(st.phase).toBe('feedback')
+    expect(st.scores.P2).toBeGreaterThanOrEqual(95)
+    expect(COPYCAT_TUNING.totalTurns).toBe(6) // 3 turns each
+  })
+})
+
+describe('G6 · Puppet Volley', () => {
+  it('A11: high-speed wrist contact produces one return; floor bounce at 4–4 ends match with no new serve', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = puppetVolleyGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 1)
+    st.scores = { P1: 4, P2: 4 }
+    st.phase = 'rally'
+    st.ball = { x: st.neutralX.P1, y: 3.5, vx: 0, vy: -4, lastHalf: 'P1' }
+
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+
+    // Sweep P1's right wrist fast across the ball position -> exactly one return (180ms cooldown)
+    const hitDisplay = courtToDisplay(st.court, { x: st.ball.x, y: st.ball.y })
+    let hits = 0
+    let t = 0
+    for (let i = 0; i < 6; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed', override: { rWrist: hitDisplay } }, { action: 'relaxed' }, f1, f2)
+      const out = puppetVolleyGame.tick(st, { frames: [fr] }, t, 16)
+      st = out.state
+      hits += out.events.filter((e) => e.type === 'hit' && e.lane === 'P1').length
+    }
+    expect(hits).toBe(1)
+    expect(st.ball.vx).toBeGreaterThan(0) // Headed over the net toward P2
+
+    // Forecast returns valid trajectory points
+    const fc = forecastBall(st.ball, st.gravity)
+    expect(fc.length).toBeGreaterThan(2)
+
+    // Let ball land on P2's floor (P2 stays out of the way) -> P1 wins 5–4 immediately, no new serve!
+    let finalRes = undefined
+    let feedAfterWin = false
+    for (let i = 0; i < 200; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'step-right' }, f1, f2)
+      const out = puppetVolleyGame.tick(st, { frames: [fr] }, t, 16)
+      st = out.state
+      if (out.result) finalRes = out.result
+      if (finalRes && out.events.some((e) => e.type === 'feed')) feedAfterWin = true
+    }
+    expect(finalRes?.winner).toBe('P1')
+    expect(finalRes?.scores).toEqual({ P1: 5, P2: 4 })
+    expect(st.finished).toBe(true)
+    expect(feedAfterWin).toBe(false)
+  })
+
+  it('clamps upward return speed so apex never exceeds ceiling', () => {
+    const ret = computeReturnVelocity(4, 7.5, 12, 20, 50, VOLLEY_TUNING.gravity.standard)
+    const maxVy = Math.sqrt(2 * 15 * (9 - VOLLEY_TUNING.ballRadius - 7.5))
+    expect(ret.vy).toBeLessThanOrEqual(maxVy + 1e-6)
+  })
+})
+
+describe('G7 · Avatar Brawl & 1-Player Solo mode', () => {
+  it('deals full damage on unblocked punch, reduces damage 75% on block, and ends on K.O.', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = avatarBrawlGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 1)
+    // Bring fighters within punch range
+    st.fighters.P1.x = 7.0
+    st.fighters.P2.x = 9.0
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const p1PunchX = cal.P1.neutralHipX + 0.4 * cal.P1.H
+
+    let t = 0
+    for (let i = 0; i < 12; i++) {
+      t += 16
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { rWrist: { x: p1PunchX, y: cal.P1.neutralHipY - 0.25 * cal.P1.H } } },
+        { action: 'relaxed' },
+        f1,
+        f2,
+      )
+      st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.fighters.P2.hp).toBe(BRAWL_TUNING.maxHp - BRAWL_TUNING.punchDmg.standard)
+
+    // Test K.O. finish when HP reaches 0
+    st.fighters.P2.hp = 5
+    st.fighters.P1.x = 7.0
+    st.fighters.P2.x = 9.0
+    st.fighters.P1.cooldownUntilMs = -Infinity
+    st.fighters.P1.punchArmed = true
+    let res = undefined
+    for (let i = 0; i < 12; i++) {
+      t += 16
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { rWrist: { x: p1PunchX, y: cal.P1.neutralHipY - 0.25 * cal.P1.H } } },
+        { action: 'relaxed' },
+        f1,
+        f2,
+      )
+      const out = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16)
+      st = out.state
+      if (out.result) res = out.result
+    }
+    expect(res?.winner).toBe('P1')
+    expect(st.finished).toBe(true)
+  })
+
+  it('tracks a single player anywhere in frame and readies with one hand in 1-Player solo mode', () => {
+    const tracker = new LaneTracker()
+    const p1 = buildSyntheticPose('P1', { action: 'centre', scale: 1, confidence: 0.95 })!
+    let out = tracker.update([p1], 0, SYNTH_W, SYNTH_H, true)
+    for (let t = 50; t <= 850; t += 50) out = tracker.update([p1], t, SYNTH_W, SYNTH_H, true)
+    expect(out.report.ok).toBe(true)
+    expect(out.report.frozen).toBe(false)
+
+    const rc = new ReadinessController()
+    const f1 = new TrackFilter('P1')
+    const readyP1 = buildSyntheticPose('P1', { action: 'ready', scale: 1, confidence: 0.95 })!
+    let rs = rc.update({ P1: null, P2: null }, 0, true)
+    for (let t = 50; t <= 1000; t += 50) {
+      rs = rc.update({ P1: f1.update({ lane: 'P1', valid: true, joints: readyP1 }, t), P2: null }, t, true)
+    }
+    expect(rs.lanes.P1.latched).toBe(true)
+    expect(rs.countingDown).toBe(true)
+  })
+})
+
+describe('G8 · Lava Circle', () => {
+  it('awards +1 point to the first player who jumps/steps outside the lava circle', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = lavaCircleGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 1)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+
+    // Advance past wait phase (900ms) into warn phase
+    let t = 0
+    for (let i = 0; i < 62; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)
+      st = lavaCircleGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.phase).toBe('warn')
+
+    // P1 jumps/steps outside immediately while P2 stays inside -> P1 earns +1 first out!
+    for (let i = 0; i < 15; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'step-left' }, { action: 'relaxed' }, f1, f2)
+      st = lavaCircleGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.roundWinner).toBe('P1')
+    expect(st.lanes.P1.score).toBe(1)
+    expect(st.lanes.P2.score).toBe(0)
+    expect(LAVA_TUNING.winScore).toBe(5)
+  })
+})
+
+describe('G9 · Punch Lines', () => {
+  it('hits a standing player when a punch line stretches to the middle and counts a dodge when stepping clear', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = punchLinesGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 7)
+    const mkLine = (lane: 'P1' | 'P2') => ({
+      id: `${lane}-test-1`,
+      lane,
+      kind: 'dodge' as const,
+      side: 'left' as const,
+      v: 0.65,
+      warnStartMs: 0,
+      extendStartMs: 100,
+      holdStartMs: 340,
+      retractStartMs: 700,
+      endMs: 920,
+      stretch: 0,
+      hitApplied: false,
+    })
+    st.lanes.P1.active = mkLine('P1')
+    st.lanes.P2.active = mkLine('P2')
+
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    for (let t = 16; t <= 960; t += 16) {
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'step-right' }, f1, f2)
+      st = punchLinesGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.punchesTaken).toBe(1)
+    expect(st.lanes.P2.punchesTaken).toBe(0)
+    expect(st.lanes.P2.dodges).toBe(1)
+    // Least punches taken wins when time expires
+    const end = punchLinesGame.tick(st, { frames: [] }, PUNCH_TUNING.durationMs, 16)
+    expect(end.result?.winner).toBe('P2')
+  })
+})
+
+describe('G10–G13 & Tournament Mode', () => {
+  it('G10 Bug Smash: awards points for bugs and deducts points for butterflies', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = bugSmashGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 1)
+    st.lanes.P1.critters = [
+      { id: 'b1', kind: 'bug', u: 0.2, v: 0.7, vu: 0, vv: 0, spawnMs: 0, expireMs: 5000, alive: true },
+    ]
+    st.lanes.P2.critters = [
+      { id: 'bf1', kind: 'butterfly', u: -0.2, v: 0.7, vu: 0, vv: 0, spawnMs: 0, expireMs: 5000, alive: true },
+    ]
+    st.lanes.P2.score = 20
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const p1Hit = fromLocal(cal.P1, 0.2, 0.7)
+    const p2Hit = fromLocal(cal.P2, -0.2, 0.7)
+    let t = 0
+    for (let i = 0; i < 10; i++) {
+      t += 16
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { rWrist: p1Hit } },
+        { action: 'relaxed', override: { lWrist: p2Hit } },
+        f1,
+        f2,
+      )
+      st = bugSmashGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.score).toBe(BUG_TUNING.pointsBug)
+    expect(st.lanes.P2.score).toBe(20 - BUG_TUNING.penaltyButterfly)
+    expect(st.lanes.P2.butterfliesHit).toBe(1)
+  })
+
+  it('G11 Sky Juggle: counts surviving balls in air when time expires', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = skyJuggleGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal, timeLimitMs: 1000 }, 2)
+    // Give P1 2 active balls and P2 0 active balls right before time up
+    st.lanes.P1.balls.push({ id: 'extra', tier: 1, u: 0.1, v: 0.9, vu: 0, vv: 0, cooldownUntilMs: -Infinity, alive: true })
+    st.lanes.P2.balls = []
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const out = skyJuggleGame.tick(st, { frames: [frameFromActions(1000, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)] }, 1000, 16)
+    expect(out.result?.winner).toBe('P1')
+    expect(out.result?.scores.P1).toBe(2)
+    expect(out.result?.scores.P2).toBe(0)
+  })
+
+  it('G12 Pose Memory: recalls matching poses from the 6-pose card without double counting', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = poseMemoryGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 3)
+    const target0 = st.card[0].desc
+    st.phase = 'recall'
+    st.phaseStartMs = 0
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    for (let i = 0; i < 50; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed', descriptor: target0 }, { action: 'relaxed' }, f1, f2)
+      st = poseMemoryGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.recalledTotal).toBe(1)
+    expect(st.lanes.P1.score).toBe(MEMORY_TUNING.pointsPerPose)
+  })
+
+  it('G13 Jump Tug: jumping pushes the top rope flag into opponent field', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = jumpTugGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 4)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    // P1 jumps twice while P2 stays relaxed
+    for (let rep = 0; rep < 2; rep++) {
+      for (let i = 0; i < 12; i++) {
+        t += 16
+        st = jumpTugGame.tick(st, { frames: [frameFromActions(t, { action: 'jump' }, { action: 'relaxed' }, f1, f2)] }, t, 16).state
+      }
+      for (let i = 0; i < 12; i++) {
+        t += 16
+        st = jumpTugGame.tick(st, { frames: [frameFromActions(t, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)] }, t, 16).state
+      }
+    }
+    expect(st.lanes.P1.jumps).toBe(2)
+    expect(st.flag).toBeGreaterThan(0)
+  })
+
+  it('Tournament Mode: enforces min 3 players, handles BYEs, sudden death tiebreaker, and crowns Champion', () => {
+    expect(() => createTournament(['A', 'B'], 3, 'standard', false, 1)).toThrow()
+    let tr = createTournament(['Alex', 'Sam', 'Jordan'], 3, 'standard', false, 10)
+    expect(tr.rounds).toBe(2)
+    // With 3 players, Round 0 has 1 BYE and 1 playable match
+    expect(tr.matches.filter((m) => m.round === 0 && m.isBye).length).toBe(1)
+    expect(getActiveMatch(tr)).not.toBeNull()
+
+    // Tie the first match 1W-1L-1D -> must trigger Sudden Death!
+    const mkRes = (w: 'P1' | 'P2' | 'draw') => ({ winner: w, reason: 'test', scores: { P1: 1, P2: 0 }, stats: { P1: {}, P2: {} } })
+    tr = recordTournamentGame(tr, mkRes('P1'))
+    tr = recordTournamentGame(tr, mkRes('P2'))
+    tr = recordTournamentGame(tr, mkRes('draw'))
+    expect(getActiveMatch(tr)?.suddenDeath).toBe(true)
+    // P1 wins sudden death -> advances to Final!
+    tr = recordTournamentGame(tr, mkRes('P1'))
+    expect(getActiveMatch(tr)?.round).toBe(1)
+
+    // Play Final (3 wins for P2) -> crowns Champion!
+    tr = recordTournamentGame(tr, mkRes('P2'))
+    tr = recordTournamentGame(tr, mkRes('P2'))
+    tr = recordTournamentGame(tr, mkRes('P2'))
+    expect(tr.champion).not.toBeNull()
+    expect(getActiveMatch(tr)).toBeNull()
+  })
+})

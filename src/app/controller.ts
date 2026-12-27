@@ -1,0 +1,2917 @@
+import { AudioEngine } from '../audio/engine'
+import { Calibrator, DriftMonitor, type Calibration, type CalPrompt } from '../core/calibration'
+import { clock } from '../core/clock'
+import { ENGINE_TUNING, MatchEngine, type PauseReason } from '../core/engine'
+import { TrackFilter } from '../core/filter'
+import { toDisplayPose } from '../core/landmarks'
+import { LaneTracker } from '../core/lanes'
+import { ReadinessController, type ReadyState } from '../core/readiness'
+import { newSeed, shuffle } from '../core/rng'
+import {
+  advanceCircuit,
+  CIRCUIT_MIN_PER_GAME_S,
+  circuitChampion,
+  commitCircuitMatch,
+  createCircuit,
+  isCircuitFinished,
+  minCircuitMinutes,
+  nextMatchId,
+  type CircuitState,
+  type PlayerCount,
+  type PlayMode,
+  type RhythmMode,
+} from '../core/session'
+import {
+  createTournament,
+  getActiveMatch,
+  recordTournamentGame,
+  TOURNAMENT_MAX_PLAYERS,
+  TOURNAMENT_MIN_PLAYERS,
+  type TournamentState,
+} from '../core/tournament'
+import { SoloCpuPartner } from '../core/cpu'
+import { SettingsStore, type Settings } from '../core/settings'
+import { GAMES, UI } from '../core/strings'
+import {
+  DIFFICULTIES,
+  GAME_ORDER,
+  LANES,
+  type Difficulty,
+  type FrameInput,
+  type Game,
+  type GameId,
+  type GameInput,
+  type Lane,
+  type Result,
+} from '../core/types'
+import { laserDodgeGame, replayInterruptedCues, validateLaserPractice, type LaserState } from '../games/laser-dodge'
+import { poseCopycatGame, validateCopycatPractice } from '../games/pose-copycat'
+import { poseWallGame, replayCurrentWall, validatePoseWallPractice, type PoseWallState } from '../games/pose-wall'
+import { puppetVolleyGame, validateVolleyPractice } from '../games/puppet-volley'
+import { barBoundaryBefore, rhythmStrikeGame, RHYTHM_TUNING, validateRhythmPractice, type RhythmEvent, type RhythmState } from '../games/rhythm-strike'
+import { avatarBrawlGame, validateBrawlPractice, type BrawlEvent } from '../games/avatar-brawl'
+import { lavaCircleGame, validateLavaPractice, type LavaEvent } from '../games/lava-circle'
+import { punchLinesGame, validatePunchPractice } from '../games/punch-lines'
+import { bugSmashGame, validateBugPractice, type BugEvent } from '../games/bug-smash'
+import { skyJuggleGame, validateJugglePractice } from '../games/sky-juggle'
+import { poseMemoryGame, validateMemoryPractice } from '../games/pose-memory'
+import { jumpTugGame, validateTugPractice } from '../games/jump-tug'
+import { drawGameIntro, drawGamePreview, INTRO_DURATION_MS } from '../render/intro'
+import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
+import { MediaPipePoseProvider } from '../providers/mediapipe'
+import { buildSyntheticPose, SyntheticPoseProvider, SYNTH_H, SYNTH_W, type SyntheticAction } from '../providers/synthetic'
+import type { PoseProvider } from '../providers/types'
+import {
+  drawCalibrationOverlay,
+  drawGameOverlay,
+  drawLiveSkeleton,
+  drawReadyOverlay,
+  drawSetupGuides,
+  drawStageBackground,
+  ParticleSystem,
+} from '../render/canvas'
+import { gameDiagramSvg } from '../ui/diagrams'
+
+export type ScreenId =
+  | 'home'
+  | 'choose'
+  | 'tournament-setup'
+  | 'tournament-bracket'
+  | 'tournament-call'
+  | 'setup'
+  | 'calibrate'
+  | 'practice'
+  | 'intro'
+  | 'ready'
+  | 'play'
+  | 'result'
+  | 'circuit-done'
+  | 'how-to-play'
+  | 'settings'
+
+const IDLE_RELEASE_MS = 90_000
+const IDLE_WARN_MS = 80_000
+
+const PROMPT_TEXT: Record<Exclude<CalPrompt, null>, string> = {
+  'step-in': 'Step into your lane',
+  'step-back': 'Step back so head & ankles are visible',
+  'move-left': 'Move left',
+  'move-right': 'Move right',
+  'improve-lighting': 'Improve lighting',
+  'bend-elbows': 'Bend elbows slightly (reduced range)',
+  relax: 'Stand relaxed (1.5 s)',
+  'arms-wide': 'Spread arms wide (1 s)',
+  'hands-up': 'Raise both hands overhead (1 s)',
+}
+
+export class MotionPartyApp {
+  private root: HTMLElement
+  private settingsStore = new SettingsStore()
+  private settings: Settings = this.settingsStore.get()
+  private audio = new AudioEngine()
+  private camera = new CameraManager()
+  private provider: PoseProvider | null = null
+  private synthetic: SyntheticPoseProvider | null = null
+
+  private laneTracker = new LaneTracker()
+  private filters: Record<Lane, TrackFilter> = { P1: new TrackFilter('P1'), P2: new TrackFilter('P2') }
+  private calibrators: Record<Lane, Calibrator> = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
+  private calibrations: Partial<Record<Lane, Calibration>> = {}
+  /** Per-player calibration cache for Tournament / 3+ players (cleared on End Session / New Tournament). */
+  private calibratedByName = new Map<string, Calibration>()
+  private calQueue: Lane[] = []
+  private calStage: 'calibrating' | 'wait-hand' = 'calibrating'
+  private calWaitHandMs = 0
+  private calLastPhase: 'relaxed' | 'wide' | 'overhead' | 'done' = 'relaxed'
+  private calSpokeHold = false
+  private calBipCount = 0
+  private driftMonitors: Record<Lane, DriftMonitor> = { P1: new DriftMonitor(), P2: new DriftMonitor() }
+  private readiness = new ReadinessController()
+  private particles = new ParticleSystem()
+  private cpuPartner = new SoloCpuPartner()
+
+  // Navigation & session state
+  private screen: ScreenId = 'home'
+  private prevScreen: ScreenId = 'home'
+  private playMode: PlayMode | 'tournament' = 'quick'
+  private playerCount: PlayerCount = 2
+  private selectedGame: GameId = 'laser-dodge'
+  private introStartMs = 0
+  private rhythmMode: RhythmMode = 'versus'
+  private circuit: CircuitState | null = null
+  private circuitDurationMin = minCircuitMinutes(GAME_ORDER.length)
+  private circuitShuffle = false
+  private circuitSelected = new Set<GameId>(GAME_ORDER)
+  private tournament: TournamentState | null = null
+  private tournamentNames: string[] = []
+  private tournamentPerGameSec = 30
+  private tournamentRecordedMatchId = ''
+  private currentMatchId = ''
+  private copycatSwapStarter = false
+  private lastResult: Result | null = null
+  private practiceDone: Record<Lane, boolean> = { P1: false, P2: false }
+
+  // Active match
+  private engine: MatchEngine<unknown, unknown, unknown> | null = null
+  private confirmAction: 'restart' | 'leave' | null = null
+  private cameraDevices: CameraDevice[] = []
+  private cameraError: CameraError | null = null
+  private providerError: string | null = null
+  private loadingModel = false
+  private driftWarning = false
+
+  // Live stage DOM refs
+  private stageVideo: HTMLVideoElement
+  private stageCanvas: HTMLCanvasElement
+  private stageCtx: CanvasRenderingContext2D
+  private uiLayer: HTMLElement
+  private topStrip: HTMLElement
+  private idleBanner: HTMLElement
+  private portraitBanner: HTMLElement
+  private diagBox: HTMLElement
+  private testDock: HTMLElement
+
+  // Loop & timing telemetry
+  private rafId: number | null = null
+  private lastRafMs = 0
+  private lastFrame: FrameInput | null = null
+  private lastSampleMs = -Infinity
+  private frameW = SYNTH_W
+  private frameH = SYNTH_H
+  private lastGoodTrackingMs = -Infinity
+  private lowRateSinceMs: number | null = null
+  private qualityTier: 0 | 1 | 2 | 3 = 0
+  private renderFps = 60
+  private lastCountdownDigit: number | null = null
+  private lastActivityMs = Date.now()
+  private idleCheckTimer: number | null = null
+  private circuitAutoNextTimer: number | null = null
+  private circuitAutoNextSec = 0
+  private lastOrientation = ''
+  private hoverPreviewRaf: number | null = null
+  private hoverPreviewCanvas: HTMLCanvasElement | null = null
+  private hoverPopover: HTMLElement | null = null
+
+  constructor(root: HTMLElement) {
+    this.root = root
+    this.root.innerHTML = ''
+    this.root.className = 'app-shell'
+
+    // Persistent stage container (video + canvas)
+    const stageWrap = document.createElement('div')
+    stageWrap.className = 'stage-wrap'
+    this.stageVideo = document.createElement('video')
+    this.stageVideo.className = 'stage-video'
+    this.stageVideo.muted = true
+    this.stageVideo.playsInline = true
+    this.stageCanvas = document.createElement('canvas')
+    this.stageCanvas.className = 'stage-canvas'
+    this.stageCtx = this.stageCanvas.getContext('2d')!
+    stageWrap.append(this.stageVideo, this.stageCanvas)
+
+    this.uiLayer = document.createElement('div')
+    this.uiLayer.style.cssText = 'position:relative;z-index:25;width:100%;height:100%;pointer-events:none;'
+
+    this.topStrip = document.createElement('div')
+    this.topStrip.className = 'top-strip'
+
+    this.idleBanner = document.createElement('div')
+    this.idleBanner.className = 'idle-warning'
+    this.idleBanner.hidden = true
+
+    this.portraitBanner = document.createElement('div')
+    this.portraitBanner.className = 'portrait-banner'
+    this.portraitBanner.hidden = true
+
+    this.diagBox = document.createElement('div')
+    this.diagBox.className = 'diag-box'
+    this.diagBox.hidden = true
+
+    this.testDock = document.createElement('div')
+    this.testDock.className = 'test-dock'
+    this.testDock.hidden = true
+
+    this.root.append(stageWrap, this.uiLayer, this.topStrip, this.idleBanner, this.portraitBanner, this.diagBox, this.testDock)
+
+    this.applySettingsClasses()
+    this.audio.setVolumes(this.settings.musicVolume, this.settings.sfxVolume, this.settings.muted)
+    this.settingsStore.subscribe((s) => {
+      this.settings = s
+      this.applySettingsClasses()
+      this.audio.setVolumes(s.musicVolume, s.sfxVolume, s.muted)
+      this.renderTopStrip()
+    })
+
+    this.camera.onStreamEnded(() => {
+      if (this.screen === 'play' && this.engine) {
+        this.engine.pause('stream-ended', 'Camera disconnected. Reconnect and resume.')
+        this.audio.stopMusic()
+      }
+      this.renderUI()
+      this.renderTopStrip()
+    })
+
+    this.bindGlobalEvents()
+    this.lastOrientation = this.orientationKey()
+    this.updatePortraitBanner()
+
+    // Optional dev/e2e query activation for automated tests (never silently substituted)
+    if (__TEST_MODE_ALLOWED__ && typeof window !== 'undefined') {
+      this.installDevHook()
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('testmode') === '1') {
+        void this.enableSyntheticTestMode()
+      }
+    }
+
+    this.renderTopStrip()
+    this.renderUI()
+    this.startLoop()
+    this.idleCheckTimer = window.setInterval(() => this.checkIdleCamera(), 1000)
+  }
+
+  private applySettingsClasses() {
+    this.root.classList.toggle('high-contrast', this.settings.highContrast)
+    this.root.classList.toggle('reduced-motion', this.settings.reducedMotion)
+    this.diagBox.hidden = !this.settings.diagnostics
+  }
+
+  private orientationKey() {
+    return window.innerWidth >= window.innerHeight ? 'landscape' : 'portrait'
+  }
+
+  private updatePortraitBanner() {
+    const portrait = window.innerHeight > window.innerWidth
+    this.portraitBanner.hidden = !portrait
+    if (portrait) {
+      this.portraitBanner.innerHTML = `<span>${UI.portraitHint}</span><button class="btn" data-act="open-settings">Settings</button>`
+      this.portraitBanner.querySelector('[data-act="open-settings"]')?.addEventListener('click', () => this.openSettings())
+    }
+  }
+
+  private bindGlobalEvents() {
+    const touchActivity = () => {
+      this.lastActivityMs = Date.now()
+      if (!this.idleBanner.hidden) this.idleBanner.hidden = true
+    }
+    window.addEventListener('pointerdown', touchActivity, { passive: true })
+    window.addEventListener('keydown', (e) => {
+      touchActivity()
+      if (e.key === 'Escape' || (e.key === ' ' && this.screen === 'play')) {
+        if (this.screen === 'play' && this.engine) {
+          e.preventDefault()
+          if (this.engine.phase === 'playing') {
+            this.pauseMatch('manual')
+          } else if (this.engine.phase === 'paused' && this.engine.pauseReason === 'manual') {
+            this.resumeMatch()
+          }
+        }
+      } else if (e.key === 'Enter' && this.screen === 'ready') {
+        e.preventDefault()
+        this.manualStartReady()
+      }
+    })
+
+    window.addEventListener('resize', () => {
+      this.resizeCanvas()
+      this.updatePortraitBanner()
+      const orient = this.orientationKey()
+      if (orient !== this.lastOrientation) {
+        this.lastOrientation = orient
+        if (this.screen === 'play' && this.engine && this.engine.phase === 'playing') {
+          // PRD A03: pause immediately on rotation, realign coordinates, countdown before play
+          this.pauseMatch('rotated', 'Orientation changed. Return to landscape and resume.')
+        }
+      }
+    })
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        if (this.screen === 'play' && this.engine) {
+          this.pauseMatch('tab-hidden', 'Paused while tab was hidden.')
+        }
+        this.audio.stopMusic()
+        // PRD §6: release camera on hidden page
+        if (this.camera.isActive) {
+          this.camera.stop()
+          this.renderTopStrip()
+        }
+      }
+    })
+  }
+
+  private resizeCanvas() {
+    const dpr = Math.min(window.devicePixelRatio || 1, this.qualityTier >= 2 ? 1 : 2)
+    const w = Math.max(1, Math.floor(window.innerWidth * dpr))
+    const h = Math.max(1, Math.floor(window.innerHeight * dpr))
+    if (this.stageCanvas.width !== w || this.stageCanvas.height !== h) {
+      this.stageCanvas.width = w
+      this.stageCanvas.height = h
+    }
+  }
+
+  private checkIdleCamera() {
+    const inMenu = this.screen === 'home' || this.screen === 'choose' || this.screen === 'how-to-play' || this.screen === 'settings'
+    if (!inMenu || (!this.camera.isActive && !this.synthetic)) {
+      this.idleBanner.hidden = true
+      return
+    }
+    const idleMs = Date.now() - this.lastActivityMs
+    if (idleMs >= IDLE_RELEASE_MS) {
+      this.stopCameraOnly()
+      this.idleBanner.hidden = true
+    } else if (idleMs >= IDLE_WARN_MS) {
+      this.idleBanner.hidden = false
+      this.idleBanner.innerHTML = `<span>${UI.idleCameraWarning}</span><button class="btn" data-act="keep-cam">Keep camera on</button>`
+      this.idleBanner.querySelector('[data-act="keep-cam"]')?.addEventListener('click', () => {
+        this.lastActivityMs = Date.now()
+        this.idleBanner.hidden = true
+      })
+    }
+  }
+
+  // ---- Camera & Provider lifecycle ----
+
+  private async startLiveCamera(deviceId?: string) {
+    this.cameraError = null
+    this.providerError = null
+    this.synthetic = null
+    this.testDock.hidden = true
+    this.renderUI()
+
+    try {
+      await this.camera.start(this.stageVideo, deviceId)
+      this.cameraDevices = await this.camera.listDevices()
+      this.frameW = this.stageVideo.videoWidth || SYNTH_W
+      this.frameH = this.stageVideo.videoHeight || SYNTH_H
+    } catch (err) {
+      this.cameraError = (err as CameraError)?.kind ? (err as CameraError) : { kind: 'unknown', message: 'Camera error', hint: 'Try again.' }
+      this.renderTopStrip()
+      this.renderUI()
+      return
+    }
+
+    await this.ensureLiveProvider()
+    this.renderTopStrip()
+    // Hands-free: once camera permission is granted during a game flow, advance directly!
+    if (this.screen === 'setup' && this.camera.isActive && this.provider?.status().ready && this.prevScreen !== 'home') {
+      if (this.hasCalibrations) {
+        this.enterReady()
+      } else {
+        this.startCalibration()
+      }
+      return
+    }
+    this.renderUI()
+  }
+
+  private async ensureLiveProvider() {
+    const wantKind = this.settings.providerMode === 'split-crop' ? 'mediapipe-split' : 'mediapipe-full'
+    if (this.provider && this.provider.kind === wantKind && this.provider.status().ready) return
+    this.provider?.dispose()
+    this.provider = null
+    this.loadingModel = true
+    this.providerError = null
+    this.renderUI()
+    try {
+      const mp = new MediaPipePoseProvider({
+        modelVariant: this.settings.modelVariant,
+        mode: this.settings.providerMode,
+      })
+      await mp.init()
+      this.provider = mp
+    } catch (err) {
+      this.providerError = err instanceof Error ? err.message : 'Failed to load local pose model.'
+    } finally {
+      this.loadingModel = false
+      this.renderUI()
+    }
+  }
+
+  async enableSyntheticTestMode() {
+    if (!__TEST_MODE_ALLOWED__) return
+    this.camera.stop()
+    this.provider?.dispose()
+    this.cameraError = null
+    this.providerError = null
+    const synth = new SyntheticPoseProvider()
+    await synth.init()
+    this.synthetic = synth
+    this.provider = synth
+    this.frameW = SYNTH_W
+    this.frameH = SYNTH_H
+    this.renderTopStrip()
+    this.renderTestDock()
+    this.renderUI()
+  }
+
+  stopCameraOnly() {
+    this.camera.stop()
+    this.provider?.dispose()
+    this.provider = null
+    this.synthetic = null
+    this.testDock.hidden = true
+    this.lastFrame = null
+    this.laneTracker.reset()
+    this.renderTopStrip()
+    this.renderUI()
+  }
+
+  endSession() {
+    this.audio.stopMusic()
+    this.stopCameraOnly()
+    this.engine?.clearBuffers()
+    this.engine = null
+    this.calibrations = {}
+    this.calibratedByName.clear()
+    this.circuit = null
+    this.lastResult = null
+    this.confirmAction = null
+    this.screen = 'home'
+    this.renderTopStrip()
+    this.renderUI()
+  }
+
+  newPlayers() {
+    this.calibrations = {}
+    this.calibratedByName.clear()
+    this.circuit = null
+    this.lastResult = null
+    this.laneTracker.reset()
+    this.filters.P1.reset()
+    this.filters.P2.reset()
+    this.renderUI()
+  }
+
+  // ---- Navigation helpers ----
+
+  private clearCircuitAutoNext() {
+    if (this.circuitAutoNextTimer !== null) {
+      clearInterval(this.circuitAutoNextTimer)
+      this.circuitAutoNextTimer = null
+    }
+    this.circuitAutoNextSec = 0
+  }
+
+  private go(next: ScreenId) {
+    this.clearCircuitAutoNext()
+    if (next !== 'settings' && next !== 'how-to-play') this.prevScreen = this.screen
+    this.screen = next
+    this.confirmAction = null
+    this.lastActivityMs = Date.now()
+    this.renderTopStrip()
+    this.renderUI()
+  }
+
+  private openSettings() {
+    this.prevScreen = this.screen
+    this.screen = 'settings'
+    this.renderUI()
+  }
+
+  private get isSolo(): boolean {
+    return this.playerCount === 1
+  }
+
+  private get hasCalibrations(): boolean {
+    return this.isSolo ? Boolean(this.calibrations.P1) : Boolean(this.calibrations.P1 && this.calibrations.P2)
+  }
+
+  private setPlayerCount(count: PlayerCount) {
+    if (this.playerCount === count) return
+    this.playerCount = count
+    this.calibrations = {}
+    this.laneTracker.reset()
+    this.filters.P1.reset()
+    this.filters.P2.reset()
+    this.renderUI()
+  }
+
+  private get effectiveDifficulty(): Difficulty {
+    if (this.playMode === 'tournament' && this.tournament) return this.tournament.difficulty
+    return this.playMode === 'circuit' && this.circuit ? this.circuit.lockedDifficulty : this.settings.difficulty
+  }
+
+  private get effectiveLowImpact(): boolean {
+    if (this.playMode === 'tournament' && this.tournament) return this.tournament.lowImpact
+    return this.playMode === 'circuit' && this.circuit ? this.circuit.lockedLowImpact : this.settings.lowImpact
+  }
+
+  private playerNameForLane(lane: Lane): string {
+    if (this.playMode === 'tournament' && this.tournament) {
+      const m = getActiveMatch(this.tournament)
+      if (m) return lane === 'P1' ? (m.p1 ?? 'P1') : (m.p2 ?? 'P2')
+    }
+    return lane === 'P1' ? 'Player 1' : 'Player 2'
+  }
+
+  private adaptCalibrationForLane(base: Calibration, lane: Lane): Calibration {
+    if (base.lane === lane) return base
+    return {
+      ...base,
+      lane,
+      neutralHipX: Math.max(base.frameW * 0.15, Math.min(base.frameW * 0.85, base.frameW - base.neutralHipX)),
+    }
+  }
+
+  /**
+   * Prepare per-player calibration queue:
+   * - Calibrates one player at a time (P1, then hand-up to P2).
+   * - In Tournament mode, reuses cached calibrations for players already calibrated
+   *   earlier so each new player is calibrated ONCE the first time they are called!
+   */
+  private startCalibration(forceAll = false) {
+    this.driftWarning = false
+    this.calibrators = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
+    this.calLastPhase = 'relaxed'
+    this.calSpokeHold = false
+    this.calBipCount = 0
+    this.calWaitHandMs = 0
+
+    if (this.isSolo) {
+      if (forceAll) this.calibrations = {}
+      this.calQueue = ['P1']
+      this.calStage = 'calibrating'
+      this.audio.speak('Player 1, stand relaxed to calibrate.')
+      this.go('calibrate')
+      return
+    }
+
+    if (this.playMode === 'tournament' && this.tournament && !forceAll) {
+      const m = getActiveMatch(this.tournament)
+      const p1Name = m?.p1 ?? null
+      const p2Name = m?.p2 ?? null
+      const q: Lane[] = []
+      if (p1Name && this.calibratedByName.has(p1Name)) {
+        this.calibrations.P1 = this.adaptCalibrationForLane(this.calibratedByName.get(p1Name)!, 'P1')
+      } else {
+        delete this.calibrations.P1
+        q.push('P1')
+      }
+      if (p2Name && this.calibratedByName.has(p2Name)) {
+        this.calibrations.P2 = this.adaptCalibrationForLane(this.calibratedByName.get(p2Name)!, 'P2')
+      } else {
+        delete this.calibrations.P2
+        q.push('P2')
+      }
+      if (q.length === 0) {
+        // Both tournament players already calibrated earlier -> skip straight to arena!
+        this.audio.speak('Both players calibrated. Hand up to start!')
+        this.enterReady()
+        return
+      }
+      this.calQueue = q
+      this.calStage = 'calibrating'
+      this.audio.speak(`${this.playerNameForLane(q[0])}, stand relaxed to calibrate.`)
+      this.go('calibrate')
+      return
+    }
+
+    this.calibrations = {}
+    this.calQueue = ['P1', 'P2']
+    this.calStage = 'calibrating'
+    this.audio.speak(`${this.playerNameForLane('P1')}, stand relaxed to calibrate.`)
+    this.go('calibrate')
+  }
+
+  private enterPracticeOrReady() {
+    this.practiceDone = { P1: false, P2: false }
+    this.go('practice')
+  }
+
+  private introNext: 'auto' | 'ready' | 'home' | 'choose' = 'auto'
+
+  private enterIntro(next: 'auto' | 'ready' | 'home' | 'choose' = 'auto') {
+    this.introStartMs = clock.now()
+    this.introNext = next
+    this.go('intro')
+  }
+
+  private finishIntro() {
+    if (this.introNext === 'ready') {
+      this.enterReady()
+      return
+    }
+    if (this.introNext === 'home') {
+      this.go('home')
+      return
+    }
+    if (this.introNext === 'choose') {
+      this.go('choose')
+      return
+    }
+    if (!this.camera.isActive && !this.synthetic) {
+      this.go('setup')
+    } else if (!this.hasCalibrations) {
+      this.startCalibration()
+    } else {
+      // Hands-free: go straight to arena & wait for HAND UP TO START
+      this.enterReady()
+    }
+  }
+
+  private enterReady() {
+    this.readiness.reset()
+    this.driftMonitors.P1.reset()
+    this.driftMonitors.P2.reset()
+    this.driftWarning = false
+    this.lastCountdownDigit = null
+    this.go('ready')
+  }
+
+  private manualStartReady() {
+    const ok = this.isSolo
+      ? Boolean(this.lastFrame?.players.P1?.valid)
+      : Boolean(this.lastFrame?.players.P1?.valid && this.lastFrame?.players.P2?.valid)
+    if (this.readiness.triggerStart(ok, clock.now())) {
+      this.audio.playSfx('ready')
+    }
+  }
+
+  private startMatch(swapCopycat = false) {
+    if (!this.hasCalibrations || !this.calibrations.P1) {
+      this.startCalibration()
+      return
+    }
+    const cals: Record<Lane, Calibration> = {
+      P1: this.calibrations.P1,
+      P2: this.isSolo ? this.cpuPartner.calibration : this.calibrations.P2!,
+    }
+    this.cpuPartner.reset()
+    const diff = this.effectiveDifficulty
+    const lowImpact = this.effectiveLowImpact
+    const seed = newSeed()
+    this.currentMatchId = nextMatchId(this.selectedGame)
+    this.lastResult = null
+    this.particles.clear()
+    this.lastGoodTrackingMs = clock.now()
+    this.lowRateSinceMs = null
+    this.qualityTier = 0
+
+    let eng: MatchEngine<unknown, unknown, unknown>
+    const timeLimitMs =
+      this.playMode === 'circuit' && this.circuit
+        ? this.circuit.perGameMs
+        : this.playMode === 'tournament' && this.tournament
+          ? this.tournament.perGameMs
+          : undefined
+    switch (this.selectedGame) {
+      case 'pose-wall':
+        eng = new MatchEngine(poseWallGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'laser-dodge':
+        eng = new MatchEngine(laserDodgeGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'rhythm-strike': {
+        const coop = this.playMode === 'quick' && this.rhythmMode === 'coop'
+        eng = new MatchEngine(
+          rhythmStrikeGame as Game<unknown, GameInput, unknown, unknown>,
+          { difficulty: diff, lowImpact, coop, timingOffsetMs: this.settings.timingOffsetMs, calibrations: cals, timeLimitMs },
+          seed,
+        )
+        const bpm = RHYTHM_TUNING.bpm[diff]
+        this.audio.startPercussion(bpm, RHYTHM_TUNING.countInBeats + RHYTHM_TUNING.playableBeats, 0)
+        break
+      }
+      case 'pose-copycat':
+        eng = new MatchEngine(
+          poseCopycatGame as Game<unknown, GameInput, unknown, unknown>,
+          { difficulty: diff, lowImpact, swapStarter: swapCopycat, calibrations: cals, timeLimitMs },
+          seed,
+        )
+        break
+      case 'puppet-volley':
+        eng = new MatchEngine(puppetVolleyGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'avatar-brawl':
+        eng = new MatchEngine(avatarBrawlGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'lava-circle':
+        eng = new MatchEngine(lavaCircleGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'punch-lines':
+        eng = new MatchEngine(punchLinesGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'bug-smash':
+        eng = new MatchEngine(bugSmashGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'sky-juggle':
+        eng = new MatchEngine(skyJuggleGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'pose-memory':
+        eng = new MatchEngine(poseMemoryGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'jump-tug':
+        eng = new MatchEngine(jumpTugGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+    }
+
+    this.engine = eng
+    this.audio.playSfx('go')
+    if (this.selectedGame !== 'rhythm-strike') {
+      this.audio.startGameMusic(this.selectedGame)
+    }
+    this.go('play')
+  }
+
+  private pauseMatch(reason: PauseReason, detail?: string) {
+    if (!this.engine || this.engine.phase === 'finished') return
+    this.engine.pause(reason, detail)
+    this.audio.stopMusic()
+    this.confirmAction = null
+    this.renderUI()
+  }
+
+  private resumeMatch(requireTrackingFirst = false) {
+    if (!this.engine) return
+    // Re-sync Rhythm Strike to bar boundary on resume (PRD §4 G3)
+    if (this.selectedGame === 'rhythm-strike') {
+      const st = this.engine.state as RhythmState
+      const barMs = barBoundaryBefore(this.engine.timeMs, st.bpm)
+      this.engine.timeMs = barMs
+      this.engine.state = { ...st, timeMs: barMs }
+    }
+    this.filters.P1.reset()
+    this.filters.P2.reset()
+    this.engine.requestResume(requireTrackingFirst)
+    this.confirmAction = null
+    this.renderUI()
+  }
+
+  private handleGameEvent(ev: unknown) {
+    const e = ev as { type?: string }
+    if (!e?.type) return
+    switch (e.type) {
+      case 'hit': {
+        const be = ev as BrawlEvent
+        if (be.type === 'hit' && 'blocked' in be) {
+          this.audio.playSfx(be.blocked ? 'shield' : 'hit')
+        } else {
+          this.audio.playSfx('hit')
+        }
+        break
+      }
+      case 'attack':
+      case 'punch':
+        this.audio.playSfx('push')
+        break
+      case 'erupt':
+        this.audio.playSfx('warn')
+        break
+      case 'escape': {
+        const le = ev as LavaEvent
+        if (le.type === 'escape') this.audio.playSfx(le.first ? 'point' : 'good')
+        break
+      }
+      case 'smash': {
+        const be = ev as BugEvent
+        if (be.type === 'smash') this.audio.playSfx(be.delta >= 0 ? 'perfect' : 'miss')
+        break
+      }
+      case 'bounce':
+      case 'jump':
+        this.audio.playSfx('good')
+        break
+      case 'pop':
+        this.audio.playSfx('miss')
+        break
+      case 'pose-recalled':
+        this.audio.playSfx('point')
+        break
+      case 'warn':
+        this.audio.playSfx('warn')
+        break
+      case 'orb-collect':
+        this.audio.playSfx('orb')
+        break
+      case 'wall-pass':
+      case 'point':
+        this.audio.playSfx('point')
+        break
+      case 'wall-fail':
+        this.audio.playSfx('miss')
+        break
+      case 'judge': {
+        const je = ev as RhythmEvent
+        if (je.type === 'judge') {
+          this.audio.playSfx(je.grade === 'perfect' ? 'perfect' : je.grade === 'good' ? 'good' : 'miss')
+        }
+        break
+      }
+      case 'brace-start':
+        this.audio.playSfx('shield')
+        break
+      case 'push-windup':
+        this.audio.playSfx('push')
+        break
+      case 'charge':
+        this.audio.playSfx('charge')
+        break
+      case 'pose-locked':
+        this.audio.playSfx('ready')
+        break
+      case 'finish':
+        this.audio.playSfx('finish')
+        this.audio.stopMusic()
+        break
+      case 'dodge':
+      case 'feed':
+      case 'spawn':
+      case 'round-start':
+      case 'recall-start':
+      case 'wall-start':
+      case 'turn-score':
+        this.audio.playSfx('ready')
+        break
+    }
+  }
+
+  // ---- Main animation & inference loop ----
+
+  private startLoop() {
+    this.resizeCanvas()
+    this.lastRafMs = clock.now()
+    const step = () => {
+      this.rafId = requestAnimationFrame(step)
+      const now = clock.now()
+      const dtMs = Math.max(0, Math.min(100, now - this.lastRafMs))
+      this.lastRafMs = now
+      if (dtMs > 0) this.renderFps = this.renderFps * 0.9 + (1000 / dtMs) * 0.1
+
+      this.resizeCanvas()
+      this.pollProvider(now)
+      this.tickStage(now, dtMs)
+      this.renderCanvas(dtMs / 1000)
+      if (this.settings.diagnostics) this.renderDiagnostics(now)
+    }
+    this.rafId = requestAnimationFrame(step)
+  }
+
+  private pollProvider(now: number) {
+    const activeStage =
+      this.screen === 'setup' ||
+      this.screen === 'calibrate' ||
+      this.screen === 'practice' ||
+      this.screen === 'intro' ||
+      this.screen === 'ready' ||
+      this.screen === 'play'
+    if (!activeStage || !this.provider || !this.provider.status().ready) return
+
+    const raw = this.provider.process(this.camera.videoElement, now)
+    if (!raw) return
+
+    this.frameW = raw.width
+    this.frameH = raw.height
+    this.lastSampleMs = raw.captureMs
+    const displayPoses = raw.poses.map((p) => toDisplayPose(p, raw.width, raw.height))
+    const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, this.isSolo)
+    const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
+    const p2 = this.isSolo
+      ? this.cpuPartner.sample(this.selectedGame, this.engine?.state ?? null, raw.captureMs, this.effectiveDifficulty)
+      : this.filters.P2.update(tracks.P2, raw.captureMs)
+    this.lastFrame = { t: raw.captureMs, frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } }
+
+    if (this.screen === 'play' && this.engine) {
+      this.engine.pushSample(raw.captureMs, { frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } })
+    }
+  }
+
+  private tickStage(now: number, dtMs: number) {
+    if (this.screen === 'intro') {
+      if (now - this.introStartMs >= INTRO_DURATION_MS) {
+        this.finishIntro()
+      }
+      return
+    }
+
+    if (this.screen === 'calibrate' && this.lastFrame) {
+      const activeLane = this.calQueue[0]
+      if (!activeLane) {
+        this.enterReady()
+        return
+      }
+
+      if (this.calStage === 'wait-hand') {
+        const pf = this.lastFrame.players[activeLane]
+        let raised = false
+        if (pf && pf.valid) {
+          const j = pf.j
+          const shY =
+            j.lShoulder.ok && j.rShoulder.ok
+              ? (j.lShoulder.y + j.rShoulder.y) / 2
+              : j.lShoulder.ok
+                ? j.lShoulder.y
+                : j.rShoulder.ok
+                  ? j.rShoulder.y
+                  : null
+          if (shY !== null) {
+            raised = (j.lWrist.ok && j.lWrist.y < shY) || (j.rWrist.ok && j.rWrist.y < shY)
+          }
+        }
+        if (raised) {
+          this.calWaitHandMs += dtMs
+          if (this.calWaitHandMs >= 500) {
+            this.calWaitHandMs = 0
+            this.calStage = 'calibrating'
+            this.calLastPhase = 'relaxed'
+            this.calSpokeHold = false
+            this.calBipCount = 0
+            this.audio.playSfx('ready')
+            this.audio.speak(`${this.playerNameForLane(activeLane)}, stand relaxed.`)
+            this.renderUI()
+          }
+        } else {
+          this.calWaitHandMs = Math.max(0, this.calWaitHandMs - dtMs * 2)
+        }
+        this.updateLiveOverlayText()
+        return
+      }
+
+      const cal = this.calibrators[activeLane]
+      const st = cal.update(this.lastFrame.players[activeLane], now, this.frameW, this.frameH, this.isSolo)
+
+      // Voice cue ("Hold still") + rhythmic bips (bip, bip, bip...) as progress climbs
+      if (st.phase !== 'done') {
+        if (st.progress > 0.05 && !this.calSpokeHold) {
+          this.calSpokeHold = true
+          this.audio.speak('Hold still')
+        }
+        const expectedBips = st.progress >= 0.75 ? 3 : st.progress >= 0.5 ? 2 : st.progress >= 0.25 ? 1 : 0
+        if (expectedBips > this.calBipCount) {
+          this.calBipCount = expectedBips
+          this.audio.playSfx('cal-bip')
+        }
+        if (st.progress === 0) {
+          this.calBipCount = 0
+        }
+      }
+
+      // Phase transition -> long "beeeep!" + announce next posture
+      if (st.phase !== this.calLastPhase) {
+        this.audio.playSfx('cal-beep')
+        this.calLastPhase = st.phase
+        this.calSpokeHold = false
+        this.calBipCount = 0
+        if (st.phase === 'wide') {
+          this.audio.speak(st.reduced ? 'Bend elbows slightly' : 'Arms wide')
+        } else if (st.phase === 'overhead') {
+          this.audio.speak('Hands overhead')
+        }
+      }
+
+      if (st.phase === 'done') {
+        const res = cal.result(this.frameW, this.frameH)
+        if (res) {
+          this.calibrations[activeLane] = res
+          if (this.playMode === 'tournament' && this.tournament) {
+            const name = this.playerNameForLane(activeLane)
+            this.calibratedByName.set(name, res)
+          }
+          if (this.isSolo) {
+            this.calibrations.P2 = this.cpuPartner.calibration
+          }
+        }
+        this.calQueue.shift()
+        if (this.calQueue.length > 0) {
+          const nextLane = this.calQueue[0]
+          this.calStage = 'wait-hand'
+          this.calWaitHandMs = 0
+          this.audio.speak(`${this.playerNameForLane(activeLane)} ready! ${this.playerNameForLane(nextLane)}, raise your hand to calibrate.`)
+          this.renderUI()
+        } else {
+          this.audio.speak('Calibration complete! Hand up to start.')
+          this.enterReady()
+        }
+      }
+      this.updateLiveOverlayText()
+      return
+    }
+
+    if (this.screen === 'practice' && this.lastFrame && this.calibrations.P1) {
+      const check = (lane: Lane) => {
+        const pf = this.lastFrame!.players[lane]
+        const cal = lane === 'P1' ? this.calibrations.P1! : (this.calibrations.P2 ?? this.cpuPartner.calibration)
+        switch (this.selectedGame) {
+          case 'pose-wall':
+            return validatePoseWallPractice(pf, cal)
+          case 'laser-dodge':
+            return validateLaserPractice(pf, cal)
+          case 'rhythm-strike':
+            return validateRhythmPractice(pf, cal)
+          case 'pose-copycat':
+            return validateCopycatPractice(pf, cal)
+          case 'puppet-volley':
+            return validateVolleyPractice(pf, cal)
+          case 'avatar-brawl':
+            return validateBrawlPractice(pf, cal)
+          case 'lava-circle':
+            return validateLavaPractice(pf, cal, this.effectiveLowImpact)
+          case 'punch-lines':
+            return validatePunchPractice(pf, cal)
+          case 'bug-smash':
+            return validateBugPractice(pf, cal)
+          case 'sky-juggle':
+            return validateJugglePractice(pf, cal)
+          case 'pose-memory':
+            return validateMemoryPractice(pf, cal)
+          case 'jump-tug':
+            return validateTugPractice(pf, cal, this.effectiveLowImpact)
+        }
+      }
+      const lanesToCheck: readonly Lane[] = this.isSolo ? ['P1'] : LANES
+      for (const lane of lanesToCheck) {
+        if (!this.practiceDone[lane] && check(lane)) {
+          this.practiceDone[lane] = true
+          this.audio.playSfx('ready')
+          this.renderUI()
+        }
+      }
+      return
+    }
+
+    if (this.screen === 'ready') {
+      const players = this.lastFrame?.players ?? { P1: null, P2: null }
+      const rs = this.readiness.update(players, now, this.isSolo)
+      if (rs.countdownDigit !== this.lastCountdownDigit) {
+        if (rs.countdownDigit !== null) this.audio.playSfx('countdown')
+        this.lastCountdownDigit = rs.countdownDigit
+      }
+      if (this.calibrations.P1) {
+        const d1 = this.driftMonitors.P1.update(this.calibrations.P1, players.P1, now)
+        const d2 = !this.isSolo && this.calibrations.P2 ? this.driftMonitors.P2.update(this.calibrations.P2, players.P2, now) : false
+        if ((d1 || d2) && !this.driftWarning) {
+          this.driftWarning = true
+          this.renderUI()
+        }
+      }
+      if (rs.started) {
+        this.startMatch(this.copycatSwapStarter)
+      }
+      return
+    }
+
+    if (this.screen === 'play' && this.engine) {
+      const rep = this.laneTracker.report
+      const trackingOk = Boolean(rep?.ok && now - this.lastSampleMs <= ENGINE_TUNING.gapPauseMs)
+      if (trackingOk) this.lastGoodTrackingMs = now
+
+      // Check sustained tracking gap (>250 ms) or lane ambiguity while playing
+      if (this.engine.phase === 'playing') {
+        if (rep?.frozen) {
+          this.replayActiveGameCues()
+          this.engine.pause('lane-ambiguous', UI.returnToSide)
+          this.engine.requestResume(true)
+          this.audio.stopMusic()
+          this.renderUI()
+        } else if (now - this.lastGoodTrackingMs > ENGINE_TUNING.gapPauseMs) {
+          const who = !rep?.lanes.P1.present ? 'P1' : !rep?.lanes.P2.present ? 'P2' : 'Both players'
+          this.replayActiveGameCues()
+          this.engine.pause('tracking-gap', `${who}: step clearly into your lane.`)
+          this.engine.requestResume(true)
+          this.audio.stopMusic()
+          this.renderUI()
+        }
+
+        // Sustained slowdown monitoring (< 12 Hz pose updates for 3 s -> adapt, then another 3 s -> pause)
+        const hz = this.provider?.status().poseHz ?? 30
+        if (hz < ENGINE_TUNING.minPoseHz && this.engine.timeMs > 2000) {
+          if (this.lowRateSinceMs === null) this.lowRateSinceMs = now
+          const slowFor = now - this.lowRateSinceMs
+          if (slowFor >= ENGINE_TUNING.slowAdaptMs && this.qualityTier < 3) {
+            this.qualityTier = (this.qualityTier + 1) as 1 | 2 | 3
+            this.provider?.setQualityTier?.(this.qualityTier)
+            this.lowRateSinceMs = now
+          } else if (slowFor >= ENGINE_TUNING.slowPauseMs && this.qualityTier >= 3) {
+            this.pauseMatch('slow-tracking', 'Pose tracking is running below 12 updates/s. Try Lite model in Settings or close other tabs.')
+          }
+        } else {
+          this.lowRateSinceMs = null
+        }
+      }
+
+      const prevPhase = this.engine.phase
+      this.engine.stepWall(dtMs, trackingOk, {
+        onEvent: (ev) => this.handleGameEvent(ev),
+      })
+
+      // Resume music / percussion track when countdown finishes
+      if (prevPhase === 'countdown' && this.engine.phase === 'playing') {
+        this.audio.playSfx('go')
+        if (this.selectedGame === 'rhythm-strike') {
+          const st = this.engine.state as RhythmState
+          this.audio.startPercussion(st.bpm, RHYTHM_TUNING.countInBeats + RHYTHM_TUNING.playableBeats, this.engine.timeMs)
+        } else {
+          this.audio.startGameMusic(this.selectedGame)
+        }
+        this.renderUI()
+      }
+
+      if (this.engine.phase === 'finished' && this.engine.result) {
+        this.lastResult = this.engine.result
+        if (this.playMode === 'circuit' && this.circuit) {
+          this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
+        } else if (this.playMode === 'tournament' && this.tournament && this.tournamentRecordedMatchId !== this.currentMatchId) {
+          this.tournamentRecordedMatchId = this.currentMatchId
+          this.tournament = recordTournamentGame(this.tournament, this.engine.result)
+        }
+        this.go('result')
+      } else if (this.engine.phase !== 'playing') {
+        this.updateLiveOverlayText()
+      }
+    }
+  }
+
+  private replayActiveGameCues() {
+    if (!this.engine) return
+    if (this.selectedGame === 'laser-dodge') {
+      const rep = replayInterruptedCues(this.engine.state as LaserState, this.engine.timeMs)
+      this.engine.state = rep.state
+    } else if (this.selectedGame === 'pose-wall') {
+      this.engine.state = replayCurrentWall(this.engine.state as PoseWallState, this.engine.timeMs)
+    }
+  }
+
+  private renderCanvas(dtS: number) {
+    const showStage =
+      this.screen === 'setup' ||
+      this.screen === 'calibrate' ||
+      this.screen === 'practice' ||
+      this.screen === 'intro' ||
+      this.screen === 'ready' ||
+      this.screen === 'play'
+    if (!showStage) return
+
+    const rc = {
+      ctx: this.stageCtx,
+      viewW: this.stageCanvas.width,
+      viewH: this.stageCanvas.height,
+      video: this.camera.videoElement,
+      isTestMode: Boolean(this.synthetic),
+      frameW: this.frameW,
+      frameH: this.frameH,
+      frame: this.lastFrame,
+      reducedMotion: this.settings.reducedMotion || this.qualityTier >= 1,
+      highContrast: this.settings.highContrast,
+      particles: this.particles,
+      dtS,
+    }
+    const rect = drawStageBackground(rc)
+
+    if (this.screen === 'setup') {
+      drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
+      if (this.synthetic) {
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
+        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
+      }
+    } else if (this.screen === 'calibrate') {
+      const activeLane = this.calQueue[0] ?? 'P1'
+      const st = this.calibrators[activeLane].status()
+      drawCalibrationOverlay(rc.ctx, rect, {
+        activeLane,
+        activeName: this.playerNameForLane(activeLane),
+        stage: this.calStage,
+        phase: st.phase,
+        progress: st.progress,
+        reduced: st.reduced,
+        handProgress: Math.min(1, this.calWaitHandMs / 500),
+        solo: this.isSolo,
+      })
+      drawLiveSkeleton(rc.ctx, rect, this.lastFrame, activeLane, activeLane === 'P1' ? '#22e5ff' : '#ff8a1f', 0.9)
+    } else if (this.screen === 'practice') {
+      drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
+      drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
+      if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
+    } else if (this.screen === 'intro') {
+      drawGameIntro(rc.ctx, rect, this.selectedGame, clock.now() - this.introStartMs, this.isSolo)
+    } else if (this.screen === 'ready') {
+      const rs: ReadyState = this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
+      if (this.synthetic) {
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.75)
+        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.75)
+      }
+      drawReadyOverlay(rc.ctx, rect, rs, GAMES[this.selectedGame].title, this.isSolo)
+    } else if (this.screen === 'play' && this.engine && this.calibrations.P1) {
+      drawGameOverlay(rc, rect, this.selectedGame, this.engine.state, {
+        P1: this.calibrations.P1,
+        P2: this.isSolo ? this.cpuPartner.calibration : this.calibrations.P2!,
+      })
+    }
+  }
+
+  private renderDiagnostics(now: number) {
+    const st = this.provider?.status()
+    const age = Number.isFinite(this.lastSampleMs) ? Math.round(now - this.lastSampleMs) : -1
+    const d = this.engine?.diagnosticsSnapshot
+    this.diagBox.innerHTML = [
+      `FPS: ${Math.round(this.renderFps)} | Pose: ${st?.poseHz ?? 0} Hz (${(st?.inferenceMs ?? 0).toFixed(1)} ms)`,
+      `Pose age: ${age} ms | Tier: ${this.qualityTier} | Dropped: ${d?.droppedSamples ?? 0}`,
+      `Provider: ${st?.kind ?? 'none'} | Pauses: ${d?.pauseReasons.slice(-3).join(', ') || 'none'}`,
+    ].join('<br/>')
+  }
+
+  // ---- Top status strip (Camera badge, Test Mode badge, Mute, Pause) ----
+
+  private renderTopStrip() {
+    const camOn = this.camera.isActive
+    const testOn = Boolean(this.synthetic)
+    const parts: string[] = []
+    if (testOn) {
+      parts.push(`<span class="badge badge-test" data-testid="test-mode-badge">TEST MODE · SYNTHETIC POSES</span>`)
+    } else if (camOn) {
+      parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>Camera on</span>`)
+      parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="Stop camera">Stop camera</button>`)
+    }
+    parts.push(
+      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${this.settings.muted ? 'Unmute audio' : 'Mute audio'}">${this.settings.muted ? '🔇 Muted' : '🔊 Sound'}</button>`,
+    )
+    if (this.screen === 'play') {
+      parts.push(`<button class="icon-btn" data-top="pause" aria-label="Pause match">⏸ Pause</button>`)
+    }
+    this.topStrip.innerHTML = parts.join('')
+    this.topStrip.querySelector('[data-top="stop-cam"]')?.addEventListener('click', () => this.stopCameraOnly())
+    this.topStrip.querySelector('[data-top="mute"]')?.addEventListener('click', () => {
+      this.settingsStore.update({ muted: !this.settings.muted })
+    })
+    this.topStrip.querySelector('[data-top="pause"]')?.addEventListener('click', () => {
+      if (this.engine?.phase === 'playing') this.pauseMatch('manual')
+      else if (this.engine?.phase === 'paused') this.resumeMatch()
+    })
+  }
+
+  // ---- Dev-only synthetic pose control dock ----
+
+  private renderTestDock() {
+    const onSimRoute = typeof window !== 'undefined' && window.location.pathname.replace(/\/+$/, '').endsWith('/simulator')
+    if (!__TEST_MODE_ALLOWED__ || !this.synthetic || onSimRoute) {
+      this.testDock.hidden = true
+      return
+    }
+    this.testDock.hidden = false
+    const actions: SyntheticAction[] = [
+      'relaxed', 'wide', 'overhead', 'ready', 'duck', 'jump', 'step-left', 'step-right',
+      'star', 'overhead-v', 'sumo-charge-open', 'sumo-push-cock', 'sumo-push-extend', 'sumo-brace',
+      'cross-hands', 'centre', 'missing',
+    ]
+    const optHtml = (cur: SyntheticAction) =>
+      actions.map((a) => `<option value="${a}" ${a === cur ? 'selected' : ''}>${a}</option>`).join('')
+    this.testDock.innerHTML = `
+      <strong>TEST MODE CONTROLS (dev/e2e only)</strong>
+      <div class="test-dock-row">
+        <label>P1 <select data-syn="P1">${optHtml(this.synthetic.players.P1.action)}</select></label>
+        <label>P2 <select data-syn="P2">${optHtml(this.synthetic.players.P2.action)}</select></label>
+        <button data-syn-btn="auto-cal">Auto-Calibrate</button>
+        <button data-syn-btn="exit-test">Exit Test Mode</button>
+      </div>
+    `
+    this.testDock.querySelector<HTMLSelectElement>('[data-syn="P1"]')?.addEventListener('change', (e) => {
+      this.synthetic?.setAction('P1', (e.target as HTMLSelectElement).value as SyntheticAction)
+    })
+    this.testDock.querySelector<HTMLSelectElement>('[data-syn="P2"]')?.addEventListener('change', (e) => {
+      this.synthetic?.setAction('P2', (e.target as HTMLSelectElement).value as SyntheticAction)
+    })
+    this.testDock.querySelector('[data-syn-btn="auto-cal"]')?.addEventListener('click', () => this.autoCalibrateSynthetic())
+    this.testDock.querySelector('[data-syn-btn="exit-test"]')?.addEventListener('click', () => this.stopCameraOnly())
+  }
+
+  /** Fast synthetic calibration helper for dev/e2e testing. */
+  autoCalibrateSynthetic() {
+    if (!this.synthetic) return
+    const run = (lane: Lane): Calibration => {
+      const cal = new Calibrator(lane)
+      const f = new TrackFilter(lane)
+      let t = 0
+      const step = (a: SyntheticAction, n: number) => {
+        for (let i = 0; i < n; i++, t += 33) {
+          const pose = buildSyntheticPose(lane, { action: a, scale: 1, confidence: 0.95 })
+          if (!pose) continue
+          const pf = f.update({ lane, valid: true, joints: pose }, t)
+          cal.update(pf, t, SYNTH_W, SYNTH_H)
+        }
+      }
+      step('relaxed', 55)
+      step('wide', 40)
+      step('overhead', 40)
+      return cal.result(SYNTH_W, SYNTH_H)!
+    }
+    this.calibrations = { P1: run('P1'), P2: run('P2') }
+    this.enterReady()
+  }
+
+  // ---- Dynamic lightweight text update during Calibrate/Play ----
+
+  private updateLiveOverlayText() {
+    if (this.screen === 'calibrate') {
+      const activeLane = this.calQueue[0]
+      const el = this.uiLayer.querySelector('[data-cal="active"]')
+      if (el && activeLane) {
+        if (this.calStage === 'wait-hand') {
+          el.textContent = `${this.playerNameForLane(activeLane)}: Raise one hand above shoulder to calibrate next`
+        } else {
+          const s = this.calibrators[activeLane].status()
+          el.textContent = `${this.playerNameForLane(activeLane)}: ${s.prompt ? PROMPT_TEXT[s.prompt] : 'Hold still'} (${Math.round(s.progress * 100)}%)`
+        }
+      }
+    } else if (this.screen === 'play' && this.engine) {
+      const cd = this.uiLayer.querySelector('[data-resume-cd]')
+      if (cd && this.engine.phase === 'countdown') {
+        cd.textContent = `Resuming in ${Math.max(1, Math.ceil(this.engine.countdownMs / 1000))}…`
+      }
+      const offer = this.uiLayer.querySelector<HTMLElement>('[data-long-pause]')
+      if (offer) offer.hidden = !this.engine.offerSetupOrExit
+    }
+  }
+
+  // ---- Screen rendering ----
+
+  private stopHoverPreview() {
+    if (this.hoverPreviewRaf !== null) {
+      cancelAnimationFrame(this.hoverPreviewRaf)
+      this.hoverPreviewRaf = null
+    }
+    if (this.hoverPreviewCanvas) {
+      this.hoverPreviewCanvas.remove()
+      this.hoverPreviewCanvas = null
+    }
+    if (this.hoverPopover) {
+      this.hoverPopover.remove()
+      this.hoverPopover = null
+    }
+  }
+
+  /** Floating animated How-to-Play preview popover when hovering a game checkbox in Circuit or Tournament. */
+  private bindLabelHoverPreview(triggerEl: HTMLElement, gameId: GameId) {
+    const start = () => {
+      if (this.settings.reducedMotion) return
+      this.stopHoverPreview()
+      const pop = document.createElement('div')
+      pop.style.cssText =
+        'position:fixed;z-index:80;width:272px;padding:8px;border-radius:14px;background:rgba(8,13,24,0.96);border:2px solid var(--p1);box-shadow:0 16px 40px rgba(0,0,0,0.65);pointer-events:none;'
+      const canvas = document.createElement('canvas')
+      const w = 256
+      const h = 144
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      canvas.width = w * dpr
+      canvas.height = h * dpr
+      canvas.style.cssText = 'width:100%;height:auto;display:block;border-radius:8px;'
+      const cap = document.createElement('div')
+      cap.style.cssText = 'margin-top:6px;font-size:12px;color:#cbd5e1;text-align:center;line-height:1.3;'
+      cap.innerHTML = `<strong style="color:#fff;">${GAMES[gameId].title}:</strong> ${GAMES[gameId].action}`
+      pop.append(canvas, cap)
+
+      // Position above the hovered label (or below if near top of viewport)
+      const r = triggerEl.getBoundingClientRect()
+      const popW = 272
+      const popH = 200
+      const left = Math.max(12, Math.min(window.innerWidth - popW - 12, r.left + r.width / 2 - popW / 2))
+      const top = r.top > popH + 16 ? r.top - popH - 10 : Math.min(window.innerHeight - popH - 12, r.bottom + 10)
+      pop.style.left = `${left}px`
+      pop.style.top = `${top}px`
+
+      document.body.append(pop)
+      this.hoverPopover = pop
+      this.hoverPreviewCanvas = canvas
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      const t0 = performance.now()
+      const loop = () => {
+        if (this.hoverPopover !== pop) return
+        ctx.save()
+        ctx.scale(dpr, dpr)
+        drawGamePreview(ctx, w, h, gameId, performance.now() - t0)
+        ctx.restore()
+        this.hoverPreviewRaf = requestAnimationFrame(loop)
+      }
+      this.hoverPreviewRaf = requestAnimationFrame(loop)
+    }
+    triggerEl.addEventListener('mouseenter', start)
+    triggerEl.addEventListener('focusin', start)
+    triggerEl.addEventListener('mouseleave', () => this.stopHoverPreview())
+    triggerEl.addEventListener('focusout', () => this.stopHoverPreview())
+  }
+
+  private bindHoverPreview(triggerEl: HTMLElement, artEl: HTMLElement, gameId: GameId) {
+    artEl.style.position = 'relative'
+    const start = () => {
+      if (this.settings.reducedMotion) return
+      this.stopHoverPreview()
+      const canvas = document.createElement('canvas')
+      canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;border-radius:inherit;'
+      const r = artEl.getBoundingClientRect()
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      canvas.width = Math.max(240, Math.round(r.width * dpr))
+      canvas.height = Math.max(135, Math.round(r.height * dpr))
+      artEl.append(canvas)
+      this.hoverPreviewCanvas = canvas
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      const t0 = performance.now()
+      const loop = () => {
+        if (this.hoverPreviewCanvas !== canvas) return
+        ctx.save()
+        ctx.scale(dpr, dpr)
+        drawGamePreview(ctx, canvas.width / dpr, canvas.height / dpr, gameId, performance.now() - t0)
+        ctx.restore()
+        this.hoverPreviewRaf = requestAnimationFrame(loop)
+      }
+      this.hoverPreviewRaf = requestAnimationFrame(loop)
+    }
+    triggerEl.addEventListener('mouseenter', start)
+    triggerEl.addEventListener('focus', start)
+    triggerEl.addEventListener('mouseleave', () => this.stopHoverPreview())
+    triggerEl.addEventListener('blur', () => this.stopHoverPreview())
+  }
+
+  private renderUI() {
+    this.stopHoverPreview()
+    this.uiLayer.innerHTML = ''
+    this.uiLayer.style.pointerEvents =
+      this.screen === 'play' ||
+      this.screen === 'calibrate' ||
+      this.screen === 'practice' ||
+      this.screen === 'intro' ||
+      this.screen === 'ready' ||
+      this.screen === 'setup'
+        ? 'none'
+        : 'auto'
+
+    switch (this.screen) {
+      case 'home':
+        this.renderHome()
+        break
+      case 'choose':
+        this.renderChoose()
+        break
+      case 'tournament-setup':
+        this.renderTournamentSetup()
+        break
+      case 'tournament-bracket':
+        this.renderTournamentBracket()
+        break
+      case 'tournament-call':
+        this.renderTournamentCall()
+        break
+      case 'setup':
+        this.renderSetup()
+        break
+      case 'calibrate':
+        this.renderCalibrate()
+        break
+      case 'practice':
+        this.renderPractice()
+        break
+      case 'intro':
+        this.renderIntro()
+        break
+      case 'ready':
+        this.renderReady()
+        break
+      case 'play':
+        this.renderPlayOverlay()
+        break
+      case 'result':
+        this.renderResult()
+        break
+      case 'circuit-done':
+        this.renderCircuitDone()
+        break
+      case 'how-to-play':
+        this.renderHowToPlay()
+        break
+      case 'settings':
+        this.renderSettings()
+        break
+    }
+
+    // Focus starts on the main action for keyboard accessibility (PRD §2)
+    const primary = this.uiLayer.querySelector<HTMLElement>('[data-autofocus]')
+    primary?.focus()
+  }
+
+  private renderHome() {
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container">
+        <div class="hero">
+          <div>
+            <h1 class="display-title">${UI.appName}</h1>
+            <p>${UI.tagline}</p>
+          </div>
+          <div class="nav-actions">
+            <div class="seg-group" role="group" aria-label="Number of players">
+              <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">1 Player</button>
+              <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">2 Players</button>
+            </div>
+            <button class="btn btn-primary" data-autofocus data-act="quick">Quick Play</button>
+            <button class="btn btn-accent" data-act="circuit">Party Circuit</button>
+            <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 Tournament</button>
+            <button class="btn" data-act="how">How to Play</button>
+            <button class="btn" data-act="settings">Settings</button>
+          </div>
+        </div>
+
+        <div class="privacy-banner">
+          <span><strong>100% On-Device Privacy:</strong> ${UI.privacyNotice}</span>
+          <button class="btn" data-act="camera-setup">${this.camera.isActive ? 'Camera Setup' : 'Enable Camera'}</button>
+        </div>
+
+        <div class="game-grid" role="list">
+          ${GAME_ORDER.map((id) => {
+            const g = GAMES[id]
+            return `<div class="game-card" role="listitem" data-game="${id}" tabindex="0">
+              <div class="game-card-art">${gameDiagramSvg(id)}</div>
+              <div class="game-card-header">
+                <h2 class="game-card-title display-title">${g.title}</h2>
+                <span class="pill">${g.key} · ${g.intensity}</span>
+              </div>
+              <div>${g.action}</div>
+              <div class="game-card-meta">
+                <span>Win: ${g.finish}</span>
+                <button class="btn game-demo-btn" type="button" data-demo="${id}" aria-label="Watch ${g.title} demo">▶ Watch Demo</button>
+              </div>
+            </div>`
+          }).join('')}
+        </div>
+      </div>
+    `
+    wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
+      b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+    )
+    wrap.querySelector('[data-act="quick"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.go('choose')
+    })
+    wrap.querySelector('[data-act="circuit"]')?.addEventListener('click', () => {
+      this.playMode = 'circuit'
+      this.go('choose')
+    })
+    wrap.querySelector('[data-act="tournament"]')?.addEventListener('click', () => {
+      this.playMode = 'tournament'
+      this.playerCount = 2
+      this.go('tournament-setup')
+    })
+    wrap.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
+    wrap.querySelector('[data-act="settings"]')?.addEventListener('click', () => this.openSettings())
+    wrap.querySelector('[data-act="camera-setup"]')?.addEventListener('click', () => this.go('setup'))
+    wrap.querySelectorAll<HTMLElement>('[data-game]').forEach((card) => {
+      const gameId = card.dataset.game as GameId
+      const art = card.querySelector<HTMLElement>('.game-card-art')
+      if (art) this.bindHoverPreview(card, art, gameId)
+      const openGame = () => {
+        this.playMode = 'quick'
+        this.selectedGame = gameId
+        this.go('choose')
+      }
+      card.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('[data-demo]')) return
+        openGame()
+      })
+      card.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if ((e.target as HTMLElement).closest('[data-demo]')) return
+          e.preventDefault()
+          openGame()
+        }
+      })
+    })
+    wrap.querySelectorAll<HTMLElement>('[data-demo]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        this.selectedGame = btn.dataset.demo as GameId
+        this.enterIntro('home')
+      })
+    })
+    this.uiLayer.append(wrap)
+  }
+
+  private renderChoose() {
+    const g = GAMES[this.selectedGame]
+    const isCircuitConfig = this.playMode === 'circuit' || this.playMode === 'tournament'
+    const selCount = this.circuitSelected.size
+    const maxGamesForDur = this.circuitDurationMin * 2 // 30 s min per game => 2 games per minute
+    const removeNeeded = Math.max(0, selCount - maxGamesForDur)
+    const circuitDurTooShort = isCircuitConfig && selCount > 0 && removeNeeded > 0
+    const perGameS = selCount > 0 ? Math.round((this.circuitDurationMin * 60) / selCount) : 0
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container">
+        <div class="row-between" style="padding-top:28px;margin-bottom:16px;">
+          <h1 class="display-title" style="margin:0;">${
+            this.playMode === 'tournament'
+              ? `🏆 Tournament · Circuit Configuration (${this.tournamentNames.length} Players)`
+              : this.playMode === 'circuit'
+                ? 'Party Circuit'
+                : `Quick Play · ${g.title}`
+          }</h1>
+          <div class="row">
+            <button class="btn" data-act="new-players">New Players</button>
+            <button class="btn" data-act="back">Back</button>
+          </div>
+        </div>
+
+        ${
+          this.playMode === 'quick'
+            ? `<div class="panel">
+                <div class="row" style="align-items:stretch;">
+                  <div style="flex:0 0 320px;max-width:100%;" class="game-card-art">${gameDiagramSvg(g.id)}</div>
+                  <div style="flex:1;min-width:240px;">
+                    <h2 class="display-title" style="margin:0 0 8px;">${g.title}</h2>
+                    <p style="margin:0 0 10px;font-size:17px;"><strong>${g.instruction}</strong></p>
+                    <p style="margin:0 0 8px;color:var(--muted);">Finish: ${g.finish} · Intensity: ${g.intensity}</p>
+                    <p style="margin:0 0 10px;color:var(--muted);font-size:14px;">Low Impact: ${g.lowImpactNote}</p>
+                    <button class="btn" type="button" data-act="choose-demo">▶ Watch Demo</button>
+                    ${
+                      g.id === 'rhythm-strike' && !this.isSolo
+                        ? `<div class="row" style="margin-top:12px;">
+                            <span>Mode:</span>
+                            <div class="seg-group" role="group" aria-label="Rhythm Strike mode">
+                              <button class="seg-btn" data-rm="versus" aria-pressed="${this.rhythmMode === 'versus'}">Versus</button>
+                              <button class="seg-btn" data-rm="coop" aria-pressed="${this.rhythmMode === 'coop'}">Shared-Combo Co-op</button>
+                            </div>
+                          </div>`
+                        : ''
+                    }
+                  </div>
+                </div>
+                <div class="row" style="margin-top:14px;">
+                  ${GAME_ORDER.map(
+                    (id) =>
+                      `<button class="btn ${id === this.selectedGame ? 'btn-primary' : ''}" data-pick="${id}">${GAMES[id].key} ${GAMES[id].title}</button>`,
+                  ).join('')}
+                </div>
+              </div>`
+            : `<div class="panel">
+                <p style="margin-top:0;">Pick which games to include in the Party Circuit (all ${GAME_ORDER.length} selected by default). Win = 2 pts, Draw = 1 pt each, Loss = 0 pts. Shared settings lock for the circuit.</p>
+                <div class="row" style="margin:12px 0;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
+                  <strong>Total Circuit Duration:</strong>
+                  <div class="seg-group" role="group" aria-label="Circuit duration presets">
+                    ${[3, minCircuitMinutes(GAME_ORDER.length), 10, 15]
+                      .map(
+                        (m) =>
+                          `<button class="seg-btn" data-cdur="${m}" aria-pressed="${this.circuitDurationMin === m}">${m} min</button>`,
+                      )
+                      .join('')}
+                  </div>
+                  <label class="row" style="gap:6px;">
+                    <input type="number" min="1" max="30" step="1" value="${this.circuitDurationMin}" data-cdur-input aria-label="Circuit duration in minutes" style="width:72px;padding:6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);text-align:center;" />
+                    <span>min</span>
+                  </label>
+                  <span class="pill tabular" data-testid="circuit-split" style="color:${circuitDurTooShort ? 'var(--gold)' : 'var(--p1)'};border-color:${circuitDurTooShort ? 'var(--gold)' : 'var(--p1)'};">
+                    ${
+                      selCount === 0
+                        ? 'Select at least 1 game'
+                        : circuitDurTooShort
+                          ? `For ${this.circuitDurationMin} min (min ${CIRCUIT_MIN_PER_GAME_S} s/game), remove ${removeNeeded} ${removeNeeded === 1 ? 'game' : 'games'}`
+                          : `= ${perGameS} s per game (×${selCount})`
+                    }
+                  </span>
+                  ${
+                    circuitDurTooShort
+                      ? `<button class="btn" type="button" data-remove-random style="min-height:36px;padding:6px 12px;font-size:13px;border-color:var(--gold);color:var(--gold);">🎲 Remove ${removeNeeded} Random</button>`
+                      : ''
+                  }
+                  <label class="toggle-label" style="margin-left:auto;">
+                    <input type="checkbox" data-cshuffle ${this.circuitShuffle ? 'checked' : ''} />
+                    Shuffle game order
+                  </label>
+                </div>
+                <div class="row-between" style="margin-bottom:8px;">
+                  <strong>Games Included (${this.circuitSelected.size} / ${GAME_ORDER.length})</strong>
+                  <div class="row">
+                    <button class="btn" type="button" data-csel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">Select All</button>
+                    <button class="btn" type="button" data-csel="none" style="min-height:34px;padding:4px 12px;font-size:13px;">Clear</button>
+                  </div>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;">
+                  ${GAME_ORDER.map(
+                    (id) => `<label class="toggle-label" style="padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid ${this.circuitSelected.has(id) ? 'var(--p1)' : 'var(--border)'};font-size:14px;">
+                      <input type="checkbox" data-cgame="${id}" ${this.circuitSelected.has(id) ? 'checked' : ''} />
+                      <span><strong>${GAMES[id].key} · ${GAMES[id].title}</strong></span>
+                    </label>`,
+                  ).join('')}
+                </div>
+                ${this.circuitShuffle ? '<p style="margin:8px 0 0;font-size:13px;color:var(--p1);">Selected games will be played in a random shuffled order.</p>' : ''}
+              </div>`
+        }
+
+        <div class="panel">
+          <div class="row-between">
+            <div class="row">
+              <strong>Players:</strong>
+              <div class="seg-group" role="group" aria-label="Players">
+                <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">1 Player (Solo)</button>
+                <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">2 Players</button>
+              </div>
+              <strong>Difficulty:</strong>
+              <div class="seg-group" role="group" aria-label="Difficulty">
+                ${DIFFICULTIES.map(
+                  (d) =>
+                    `<button class="seg-btn" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${d[0].toUpperCase() + d.slice(1)}</button>`,
+                ).join('')}
+              </div>
+            </div>
+            <label class="toggle-label">
+              <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+              Low Impact (no jumps or kicks)
+            </label>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <span style="color:${circuitDurTooShort ? 'var(--gold)' : 'var(--muted)'};">
+            ${
+              circuitDurTooShort
+                ? `For ${this.circuitDurationMin} min, remove ${removeNeeded} ${removeNeeded === 1 ? 'game' : 'games'} (or pick at least ${minCircuitMinutes(selCount)} min).`
+                : this.hasCalibrations
+                  ? this.isSolo
+                    ? 'Player 1 calibrated.'
+                    : 'Both players calibrated.'
+                  : 'Camera setup & calibration next.'
+            }
+          </span>
+          <button class="btn btn-primary" data-autofocus data-act="continue" ${isCircuitConfig && (selCount === 0 || circuitDurTooShort) ? 'disabled' : ''}>${
+            this.playMode === 'tournament'
+              ? 'Generate Bracket & Start Tournament'
+              : `Continue to ${this.camera.isActive || this.synthetic ? (this.hasCalibrations ? 'Practice' : 'Calibrate') : 'Camera Setup'}`
+          }</button>
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => {
+      this.go(this.playMode === 'tournament' ? 'tournament-setup' : 'home')
+    })
+    wrap.querySelector('[data-act="choose-demo"]')?.addEventListener('click', () => this.enterIntro('choose'))
+    wrap.querySelector('[data-act="new-players"]')?.addEventListener('click', () => this.newPlayers())
+    wrap.querySelectorAll<HTMLElement>('[data-pick]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.selectedGame = b.dataset.pick as GameId
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-rm]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.rhythmMode = b.dataset.rm as RhythmMode
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
+      b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-cdur]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.circuitDurationMin = Number(b.dataset.cdur)
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector<HTMLInputElement>('[data-cdur-input]')?.addEventListener('change', (e) => {
+      const val = Math.max(1, Math.min(30, Math.round(Number((e.target as HTMLInputElement).value) || 1)))
+      this.circuitDurationMin = val
+      this.renderUI()
+    })
+    wrap.querySelector<HTMLInputElement>('[data-cshuffle]')?.addEventListener('change', (e) => {
+      this.circuitShuffle = (e.target as HTMLInputElement).checked
+      this.renderUI()
+    })
+    wrap.querySelectorAll<HTMLInputElement>('[data-cgame]').forEach((el) => {
+      const id = el.dataset.cgame as GameId
+      if (el.parentElement) this.bindLabelHoverPreview(el.parentElement, id)
+      el.addEventListener('change', () => {
+        if (el.checked) this.circuitSelected.add(id)
+        else this.circuitSelected.delete(id)
+        this.renderUI()
+      })
+    })
+    wrap.querySelector('[data-csel="all"]')?.addEventListener('click', () => {
+      this.circuitSelected = new Set(GAME_ORDER)
+      this.renderUI()
+    })
+    wrap.querySelector('[data-csel="none"]')?.addEventListener('click', () => {
+      this.circuitSelected = new Set()
+      this.renderUI()
+    })
+    wrap.querySelector('[data-remove-random]')?.addEventListener('click', () => {
+      const current = [...this.circuitSelected]
+      const toDrop = shuffle(current, {
+        next: () => Math.random(),
+        int: (n: number) => Math.floor(Math.random() * n),
+        pick: <T>(xs: readonly T[]) => xs[Math.floor(Math.random() * xs.length)],
+        state: () => 0,
+      }).slice(0, removeNeeded)
+      for (const id of toDrop) this.circuitSelected.delete(id)
+      this.renderUI()
+    })
+    wrap.querySelectorAll<HTMLElement>('[data-diff]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settingsStore.update({ difficulty: b.dataset.diff as Difficulty })
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
+    })
+    wrap.querySelector('[data-act="continue"]')?.addEventListener('click', () => {
+      if (this.playMode === 'tournament') {
+        const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+        if (chosen.length === 0) return
+        const perGameMs = Math.max(CIRCUIT_MIN_PER_GAME_S * 1000, Math.round((this.circuitDurationMin * 60_000) / chosen.length))
+        this.tournament = createTournament(
+          this.tournamentNames,
+          chosen.length,
+          this.settings.difficulty,
+          this.settings.lowImpact,
+          undefined,
+          { selectedGames: chosen, perGameMs, shuffleGames: this.circuitShuffle },
+        )
+        this.go('tournament-bracket')
+        return
+      }
+      if (this.playMode === 'circuit') {
+        const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+        if (chosen.length === 0) return
+        this.circuit = createCircuit(this.settings.difficulty, this.settings.lowImpact, this.circuitDurationMin, this.circuitShuffle, undefined, chosen)
+        this.selectedGame = this.circuit.games[0]
+      }
+      // Show the animated How-to-Play intro immediately before setup/calibration!
+      this.enterIntro('auto')
+    })
+    const chooseArt = wrap.querySelector<HTMLElement>('.game-card-art')
+    if (chooseArt && this.playMode === 'quick') {
+      this.bindHoverPreview(chooseArt, chooseArt, this.selectedGame)
+    }
+    this.uiLayer.append(wrap)
+  }
+
+  private renderTournamentSetup() {
+    const selCount = this.circuitSelected.size
+    const perGameS = Math.max(CIRCUIT_MIN_PER_GAME_S, this.tournamentPerGameSec)
+    const totalMatchSec = selCount * perGameS
+    const totalMin = Math.floor(totalMatchSec / 60)
+    const totalRemS = totalMatchSec % 60
+    const totalFmt = totalMin > 0 ? `${totalMin}m${totalRemS > 0 ? ` ${totalRemS}s` : ''}` : `${totalRemS}s`
+    const canStart = this.tournamentNames.length >= TOURNAMENT_MIN_PLAYERS && selCount > 0
+
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:960px;">
+        <div class="row-between" style="padding-top:28px;margin-bottom:16px;">
+          <h1 class="display-title" style="margin:0;">🏆 Tournament Mode</h1>
+          <button class="btn" data-act="back">Back</button>
+        </div>
+
+        <div class="panel">
+          <div class="row-between" style="margin-bottom:10px;">
+            <strong>Players (${this.tournamentNames.length} / ${TOURNAMENT_MAX_PLAYERS})</strong>
+            <span class="pill" style="color:${this.tournamentNames.length >= TOURNAMENT_MIN_PLAYERS ? 'var(--ok)' : 'var(--gold)'};border-color:${this.tournamentNames.length >= TOURNAMENT_MIN_PLAYERS ? 'var(--ok)' : 'var(--gold)'};">
+              Minimum ${TOURNAMENT_MIN_PLAYERS} players required (4 or 8 recommended for an even bracket)
+            </span>
+          </div>
+
+          <form class="row" data-tform style="margin-bottom:12px;">
+            <input type="text" data-tname placeholder="Enter player name…" maxlength="20" style="flex:1;min-width:180px;padding:10px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);" ${this.tournamentNames.length >= TOURNAMENT_MAX_PLAYERS ? 'disabled' : ''} />
+            <button class="btn btn-primary" type="submit" ${this.tournamentNames.length >= TOURNAMENT_MAX_PLAYERS ? 'disabled' : ''}>Add Player</button>
+            <button class="btn" type="button" data-act="sample-4">Fill 4 Sample Players</button>
+          </form>
+
+          <div class="row" style="gap:8px;min-height:40px;">
+            ${
+              this.tournamentNames.length === 0
+                ? '<span style="color:var(--muted);font-size:14px;">No players added yet. Add at least 3 names to generate the bracket tree.</span>'
+                : this.tournamentNames
+                    .map(
+                      (n, idx) =>
+                        `<span class="badge">${idx + 1}. ${n} <button type="button" data-del-player="${idx}" aria-label="Remove ${n}" style="background:none;border:none;color:var(--danger);cursor:pointer;min-height:24px;min-width:24px;padding:0 4px;">✕</button></span>`,
+                    )
+                    .join('')
+            }
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="row" style="margin-bottom:12px;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
+            <strong>Time per Game:</strong>
+            <div class="seg-group" role="group" aria-label="Time per game in seconds">
+              ${[30, 45, 60, 90]
+                .map(
+                  (s) =>
+                    `<button class="seg-btn" type="button" data-tsec="${s}" aria-pressed="${perGameS === s}">${s} s</button>`,
+                )
+                .join('')}
+            </div>
+            <label class="row" style="gap:6px;">
+              <input type="number" min="${CIRCUIT_MIN_PER_GAME_S}" max="300" step="5" value="${perGameS}" data-tsec-input aria-label="Time per game in seconds" style="width:80px;padding:6px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);text-align:center;" />
+              <span>s</span>
+            </label>
+            <span class="pill tabular" style="color:var(--p1);border-color:var(--p1);">
+              ${selCount === 0 ? 'Select at least 1 game' : `= ${totalFmt} per match (×${selCount})`}
+            </span>
+            <label class="toggle-label" style="margin-left:auto;">
+              <input type="checkbox" data-cshuffle ${this.circuitShuffle ? 'checked' : ''} />
+              Shuffle game order
+            </label>
+          </div>
+
+          <div class="row-between" style="margin-bottom:8px;">
+            <strong>Games Included per Match (${selCount} / ${GAME_ORDER.length})</strong>
+            <div class="row">
+              <button class="btn" type="button" data-csel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">Select All</button>
+              <button class="btn" type="button" data-csel="none" style="min-height:34px;padding:4px 12px;font-size:13px;">Clear</button>
+            </div>
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px;margin-bottom:14px;">
+            ${GAME_ORDER.map(
+              (id) => `<label class="toggle-label" style="padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid ${this.circuitSelected.has(id) ? 'var(--p1)' : 'var(--border)'};font-size:14px;">
+                <input type="checkbox" data-cgame="${id}" ${this.circuitSelected.has(id) ? 'checked' : ''} />
+                <span><strong>${GAMES[id].key} · ${GAMES[id].title}</strong></span>
+              </label>`,
+            ).join('')}
+          </div>
+
+          <div class="row-between">
+            <div class="row">
+              <strong>Difficulty:</strong>
+              <div class="seg-group" role="group" aria-label="Difficulty">
+                ${DIFFICULTIES.map(
+                  (d) =>
+                    `<button class="seg-btn" type="button" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${d[0].toUpperCase() + d.slice(1)}</button>`,
+                ).join('')}
+              </div>
+            </div>
+            <label class="toggle-label">
+              <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+              Low Impact (no jumps or kicks)
+            </label>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <span style="color:var(--muted);font-size:14px;">
+            Each match plays ${selCount} selected ${selCount === 1 ? 'game' : 'games'} at ${perGameS} s each (${totalFmt} total, Sudden Death if tied).
+          </span>
+          <button class="btn btn-primary" data-autofocus data-act="gen-bracket" ${canStart ? '' : 'disabled'}>Generate Bracket & Start Tournament</button>
+        </div>
+      </div>
+    `
+
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelector('[data-act="sample-4"]')?.addEventListener('click', () => {
+      this.tournamentNames = ['Alex', 'Sam', 'Jordan', 'Taylor']
+      this.renderUI()
+    })
+    wrap.querySelector<HTMLFormElement>('[data-tform]')?.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const inp = wrap.querySelector<HTMLInputElement>('[data-tname]')
+      const name = inp?.value.trim() ?? ''
+      if (name && this.tournamentNames.length < TOURNAMENT_MAX_PLAYERS && !this.tournamentNames.includes(name)) {
+        this.tournamentNames.push(name)
+        this.renderUI()
+      }
+    })
+    wrap.querySelectorAll<HTMLElement>('[data-del-player]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.tournamentNames.splice(Number(b.dataset.delPlayer), 1)
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-tsec]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.tournamentPerGameSec = Math.max(CIRCUIT_MIN_PER_GAME_S, Number(b.dataset.tsec))
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector<HTMLInputElement>('[data-tsec-input]')?.addEventListener('change', (e) => {
+      this.tournamentPerGameSec = Math.max(CIRCUIT_MIN_PER_GAME_S, Math.min(300, Math.round(Number((e.target as HTMLInputElement).value) || CIRCUIT_MIN_PER_GAME_S)))
+      this.renderUI()
+    })
+    wrap.querySelector<HTMLInputElement>('[data-cshuffle]')?.addEventListener('change', (e) => {
+      this.circuitShuffle = (e.target as HTMLInputElement).checked
+      this.renderUI()
+    })
+    wrap.querySelectorAll<HTMLInputElement>('[data-cgame]').forEach((el) => {
+      const id = el.dataset.cgame as GameId
+      if (el.parentElement) this.bindLabelHoverPreview(el.parentElement, id)
+      el.addEventListener('change', () => {
+        if (el.checked) this.circuitSelected.add(id)
+        else this.circuitSelected.delete(id)
+        this.renderUI()
+      })
+    })
+    wrap.querySelector('[data-csel="all"]')?.addEventListener('click', () => {
+      this.circuitSelected = new Set(GAME_ORDER)
+      this.renderUI()
+    })
+    wrap.querySelector('[data-csel="none"]')?.addEventListener('click', () => {
+      this.circuitSelected = new Set()
+      this.renderUI()
+    })
+    wrap.querySelectorAll<HTMLElement>('[data-diff]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settingsStore.update({ difficulty: b.dataset.diff as Difficulty })
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
+    })
+    wrap.querySelector('[data-act="gen-bracket"]')?.addEventListener('click', () => {
+      if (!canStart) return
+      this.calibratedByName.clear()
+      const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+      this.playMode = 'tournament'
+      this.playerCount = 2
+      this.tournament = createTournament(
+        this.tournamentNames,
+        chosen.length,
+        this.settings.difficulty,
+        this.settings.lowImpact,
+        undefined,
+        { selectedGames: chosen, perGameMs: perGameS * 1000, shuffleGames: this.circuitShuffle },
+      )
+      this.go('tournament-bracket')
+    })
+    this.uiLayer.append(wrap)
+  }
+
+  private renderTournamentBracket() {
+    const t = this.tournament
+    if (!t) {
+      this.go('tournament-setup')
+      return
+    }
+    const active = getActiveMatch(t)
+    const roundName = (r: number) =>
+      r === t.rounds - 1 ? 'Final' : r === t.rounds - 2 ? 'Semifinals' : `Round ${r + 1}`
+
+    const cols = Array.from({ length: t.rounds }, (_, r) => {
+      const ms = t.matches.filter((m) => m.round === r)
+      return `<div class="bracket-col">
+        <div class="bracket-col-title">${roundName(r)}</div>
+        ${ms
+          .map(
+            (m) => `<div class="bracket-match ${m.id === t.activeMatchId ? 'active' : m.winner ? 'done' : ''}">
+              <div class="bracket-slot ${m.winner && m.winner === m.p1 ? 'winner' : ''}">
+                <span>${m.p1 ?? 'TBD'}</span>
+                <span class="tabular">${m.isBye ? 'BYE' : m.scores.P1}</span>
+              </div>
+              <div class="bracket-slot ${m.winner && m.winner === m.p2 ? 'winner' : ''}">
+                <span>${m.p2 ?? (m.isBye ? '—' : 'TBD')}</span>
+                <span class="tabular">${m.isBye ? '' : m.scores.P2}</span>
+              </div>
+            </div>`,
+          )
+          .join('')}
+      </div>`
+    }).join('')
+
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container">
+        <div class="row-between" style="padding-top:28px;margin-bottom:14px;">
+          <h1 class="display-title" style="margin:0;">🏆 Tournament Bracket</h1>
+          <div class="row">
+            <button class="btn" data-act="new-tour">New Tournament</button>
+            <button class="btn" data-act="home">Home</button>
+          </div>
+        </div>
+
+        ${
+          t.champion
+            ? `<div class="panel" style="text-align:center;border-color:var(--gold);">
+                <h2 class="display-title" style="margin:0 0 6px;font-size:38px;color:var(--gold);" data-testid="tournament-champion">🏆 ${t.champion} IS CHAMPION!</h2>
+                <p style="margin:0;color:var(--muted);">Won the ${t.players.length}-player tournament (${t.gamesPerMatch} random games per match).</p>
+              </div>`
+            : ''
+        }
+
+        <div class="panel">
+          <div class="bracket-grid">${cols}</div>
+        </div>
+
+        ${
+          active
+            ? `<div class="row-between">
+                <span><strong>Up Next:</strong> ${active.p1} vs ${active.p2} (${active.games.length} random games)</span>
+                <button class="btn btn-primary" data-autofocus data-act="call-match">Call Players to Arena</button>
+              </div>`
+            : ''
+        }
+      </div>
+    `
+    wrap.querySelector('[data-act="new-tour"]')?.addEventListener('click', () => this.go('tournament-setup'))
+    wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelector('[data-act="call-match"]')?.addEventListener('click', () => this.go('tournament-call'))
+    this.uiLayer.append(wrap)
+  }
+
+  private renderTournamentCall() {
+    const t = this.tournament
+    const m = t ? getActiveMatch(t) : null
+    if (!t || !m || !m.p1 || !m.p2) {
+      this.go('tournament-bracket')
+      return
+    }
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:860px;padding-top:28px;">
+        <div class="panel" style="text-align:center;">
+          <div class="pill" style="display:inline-block;margin-bottom:8px;">TOURNAMENT MATCH · ${m.games.length} RANDOM GAMES</div>
+          <h1 class="display-title" style="margin:0 0 6px;">Players — Step Into Place!</h1>
+          <div class="name-cards">
+            <div class="name-card p1">
+              <div style="color:var(--p1);font-weight:900;letter-spacing:0.08em;">P1 · STAND LEFT</div>
+              <div class="name-card-name" data-testid="call-p1">${m.p1}</div>
+            </div>
+            <div class="name-card p2">
+              <div style="color:var(--p2);font-weight:900;letter-spacing:0.08em;">P2 · STAND RIGHT</div>
+              <div class="name-card-name" data-testid="call-p2">${m.p2}</div>
+            </div>
+          </div>
+          <p style="margin:0 0 16px;color:var(--muted);">
+            <strong>Games:</strong> ${m.games.map((id) => GAMES[id].title).join(' → ')}
+          </p>
+          <div class="row" style="justify-content:center;">
+            <button class="btn btn-primary" data-autofocus data-act="start-tour-match">✋ Enter Arena (Hand Up to Start)</button>
+            <button class="btn" data-act="recal-pair">Calibrate New Pair</button>
+            <button class="btn" data-act="back-bracket">Back to Bracket</button>
+          </div>
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="back-bracket"]')?.addEventListener('click', () => this.go('tournament-bracket'))
+    wrap.querySelector('[data-act="recal-pair"]')?.addEventListener('click', () => {
+      this.calibrations = {}
+      this.selectedGame = m.games[m.gameIndex]
+      this.enterIntro('auto')
+    })
+    wrap.querySelector('[data-act="start-tour-match"]')?.addEventListener('click', () => {
+      this.selectedGame = m.games[m.gameIndex]
+      // Check if either player in this match is new and needs one-time calibration
+      const p1Cal = m.p1 ? this.calibratedByName.get(m.p1) : undefined
+      const p2Cal = m.p2 ? this.calibratedByName.get(m.p2) : undefined
+      if (p1Cal && p2Cal) {
+        this.calibrations = {
+          P1: this.adaptCalibrationForLane(p1Cal, 'P1'),
+          P2: this.adaptCalibrationForLane(p2Cal, 'P2'),
+        }
+      } else {
+        this.calibrations = {}
+      }
+      this.enterIntro('auto')
+    })
+    this.uiLayer.append(wrap)
+  }
+
+  private renderSetup() {
+    const camReady = (this.camera.isActive || Boolean(this.synthetic)) && Boolean(this.provider?.status().ready)
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+    overlay.innerHTML = `
+      <div></div>
+      ${
+        !camReady
+          ? `<div class="stage-card">
+              <h2 class="display-title" style="margin:0 0 8px;">Camera Setup</h2>
+              <p style="margin:0 0 10px;color:var(--muted);">${UI.privacyNotice}</p>
+              <p style="margin:0 0 14px;font-size:14px;"><strong>Safety:</strong> ${UI.safetyNotice}</p>
+              ${
+                this.cameraError
+                  ? `<div class="panel" role="alert" style="border-color:var(--danger);background:rgba(255,51,85,0.12);">
+                      <strong>${this.cameraError.message}</strong><br/>
+                      <span style="color:var(--muted);">${this.cameraError.hint}</span>
+                    </div>`
+                  : ''
+              }
+              ${
+                this.providerError
+                  ? `<div class="panel" role="alert" style="border-color:var(--danger);">
+                      <strong>Pose model failed to load:</strong> ${this.providerError}
+                    </div>`
+                  : ''
+              }
+              <div class="row" style="margin-bottom:12px;">
+                <label class="toggle-label">
+                  <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+                  Low Impact (no jumps or kicks)
+                </label>
+              </div>
+              <div class="row">
+                <button class="btn btn-primary" data-autofocus data-act="enable-cam" ${this.loadingModel ? 'disabled' : ''}>
+                  ${this.loadingModel ? 'Loading local pose model…' : this.cameraError ? 'Retry Camera' : 'Enable Camera'}
+                </button>
+                <button class="btn" data-act="how">How to Play</button>
+                <button class="btn" data-act="back">Back</button>
+                ${
+                  __TEST_MODE_ALLOWED__
+                    ? `<button class="btn" data-act="synth" style="border-color:#fbbf24;color:#fef3c7;">Dev: Synthetic Test Mode</button>`
+                    : ''
+                }
+              </div>
+            </div>`
+          : `<div></div>`
+      }
+      <div class="stage-bottom-bar">
+        ${
+          this.cameraDevices.length > 1
+            ? `<label>Camera <select data-act="cam-select">${this.cameraDevices
+                .map((d) => `<option value="${d.deviceId}" ${d.deviceId === this.camera.deviceId ? 'selected' : ''}>${d.label}</option>`)
+                .join('')}</select></label>`
+            : ''
+        }
+        <span style="font-size:14px;color:var(--muted);">Stand on the P1 (left) and P2 (right) marks so head & ankles fit.</span>
+        ${camReady ? `<button class="btn btn-primary" data-autofocus data-act="go-cal">Start Calibration</button>` : ''}
+        <button class="btn" data-act="back">Back</button>
+      </div>
+    `
+    overlay.querySelector('[data-act="enable-cam"]')?.addEventListener('click', () => void this.startLiveCamera())
+    overlay.querySelector('[data-act="synth"]')?.addEventListener('click', () => void this.enableSyntheticTestMode())
+    overlay.querySelector('[data-act="go-cal"]')?.addEventListener('click', () => this.startCalibration())
+    overlay.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
+    overlay.querySelectorAll('[data-act="back"]').forEach((b) => b.addEventListener('click', () => this.go('choose')))
+    overlay.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
+    })
+    overlay.querySelector<HTMLSelectElement>('[data-act="cam-select"]')?.addEventListener('change', (e) => {
+      void this.startLiveCamera((e.target as HTMLSelectElement).value)
+    })
+    this.uiLayer.append(overlay)
+  }
+
+  private renderCalibrate() {
+    const activeLane = this.calQueue[0] ?? 'P1'
+    const name = this.playerNameForLane(activeLane)
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+    overlay.innerHTML = `
+      <div class="lane-error-row" style="grid-template-columns:1fr;max-width:620px;">
+        <div class="lane-alert ${activeLane === 'P1' ? 'p1' : 'p2'}" data-cal="active">
+          ${this.calStage === 'wait-hand' ? `${name}: Raise one hand above shoulder to calibrate next` : `${name}: Stand relaxed (1.5 s)`}
+        </div>
+      </div>
+      <div></div>
+      <div class="stage-bottom-bar">
+        <span>Hands-free calibration (one player at a time): match the example avatar & hold still for the beeps.</span>
+        ${this.calStage === 'wait-hand' ? `<button class="btn btn-primary" data-autofocus data-act="start-next-cal">Start ${name} Now</button>` : ''}
+        <button class="btn" data-act="restart-cal">Reset</button>
+        <button class="btn" data-act="back">Back</button>
+      </div>
+    `
+    overlay.querySelector('[data-act="start-next-cal"]')?.addEventListener('click', () => {
+      this.calStage = 'calibrating'
+      this.calWaitHandMs = 0
+      this.calLastPhase = 'relaxed'
+      this.calSpokeHold = false
+      this.calBipCount = 0
+      this.renderUI()
+    })
+    overlay.querySelector('[data-act="restart-cal"]')?.addEventListener('click', () => this.startCalibration(true))
+    overlay.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('setup'))
+    this.uiLayer.append(overlay)
+  }
+
+  private renderPractice() {
+    const g = GAMES[this.selectedGame]
+    const readyToProceed = this.isSolo ? this.practiceDone.P1 : this.practiceDone.P1 && this.practiceDone.P2
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+    overlay.innerHTML = `
+      <div class="lane-error-row" style="${this.isSolo ? 'grid-template-columns:1fr;max-width:560px;' : ''}">
+        <div class="lane-alert p1">P1 Practice: ${this.practiceDone.P1 ? 'Done ✓' : g.practicePrompt}</div>
+        ${this.isSolo ? '' : `<div class="lane-alert p2">P2 Practice: ${this.practiceDone.P2 ? 'Done ✓' : g.practicePrompt}</div>`}
+      </div>
+      <div></div>
+      <div class="stage-bottom-bar">
+        <span><strong>${g.title}</strong> — Try the move! No points counted yet.</span>
+        <button class="btn btn-primary" data-autofocus data-act="skip">${readyToProceed ? 'Continue to Arena' : 'Skip Practice'}</button>
+        <button class="btn" data-act="recal">Recalibrate</button>
+      </div>
+    `
+    overlay.querySelector('[data-act="skip"]')?.addEventListener('click', () => this.enterReady())
+    overlay.querySelector('[data-act="recal"]')?.addEventListener('click', () => this.startCalibration())
+    this.uiLayer.append(overlay)
+  }
+
+  private renderIntro() {
+    const g = GAMES[this.selectedGame]
+    const nextLabel =
+      this.introNext === 'ready'
+        ? 'Skip to Arena'
+        : this.introNext === 'home'
+          ? 'Done'
+          : this.introNext === 'choose'
+            ? 'Back to Game'
+            : !this.camera.isActive && !this.synthetic
+              ? 'Continue to Camera Setup'
+              : !this.hasCalibrations
+                ? 'Continue to Calibration'
+                : 'Skip to Arena'
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+    overlay.innerHTML = `
+      <div></div>
+      <div></div>
+      <div class="stage-bottom-bar">
+        <span><strong>${g.title}</strong> — Watch how to play…</span>
+        ${this.introNext === 'home' ? '<button class="btn btn-primary" data-autofocus data-act="play-from-demo">Play This Game</button>' : ''}
+        <button class="btn ${this.introNext === 'home' ? '' : 'btn-primary'}" ${this.introNext === 'home' ? '' : 'data-autofocus'} data-act="skip-intro">${nextLabel}</button>
+        ${this.introNext === 'auto' ? '<button class="btn" data-act="back-intro">Back</button>' : ''}
+      </div>
+    `
+    overlay.querySelector('[data-act="play-from-demo"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.go('choose')
+    })
+    overlay.querySelector('[data-act="skip-intro"]')?.addEventListener('click', () => this.finishIntro())
+    overlay.querySelector('[data-act="back-intro"]')?.addEventListener('click', () => this.go('choose'))
+    this.uiLayer.append(overlay)
+  }
+
+  private renderReady() {
+    const g = GAMES[this.selectedGame]
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+    overlay.innerHTML = `
+      ${
+        this.driftWarning
+          ? `<div class="lane-error-row"><div class="lane-alert warn" style="grid-column:1 / -1;">Player height changed by >15%. Recommend recalibrating before starting.</div></div>`
+          : '<div></div>'
+      }
+      <div></div>
+      <div class="stage-bottom-bar">
+        <span><strong>${g.title}</strong> — ${this.isSolo ? 'Raise one hand above shoulder' : 'Both players raise one hand above shoulder'}, or press Start / Enter.</span>
+        <button class="btn btn-primary" data-autofocus data-act="start">Start Match</button>
+        <button class="btn" data-act="try-practice">Practice</button>
+        <button class="btn" data-act="replay-intro">Watch Demo</button>
+        <button class="btn" data-act="recal">Recalibrate</button>
+        <button class="btn" data-act="back">Back</button>
+      </div>
+    `
+    overlay.querySelector('[data-act="start"]')?.addEventListener('click', () => this.manualStartReady())
+    overlay.querySelector('[data-act="try-practice"]')?.addEventListener('click', () => this.enterPracticeOrReady())
+    overlay.querySelector('[data-act="replay-intro"]')?.addEventListener('click', () => this.enterIntro('ready'))
+    overlay.querySelector('[data-act="recal"]')?.addEventListener('click', () => this.startCalibration())
+    overlay.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('choose'))
+    this.uiLayer.append(overlay)
+  }
+
+  private renderPlayOverlay() {
+    if (!this.engine) return
+    const overlay = document.createElement('div')
+    overlay.className = 'stage-overlay'
+
+    if (this.engine.phase === 'paused' || this.engine.phase === 'recovering-track') {
+      const reasonTitle =
+        this.engine.pauseReason === 'lane-ambiguous'
+          ? UI.returnToSide
+          : this.engine.pauseReason === 'tracking-gap'
+            ? 'Tracking Paused'
+            : this.engine.pauseReason === 'rotated'
+              ? 'Orientation Changed'
+              : this.engine.pauseReason === 'tab-hidden'
+                ? 'Tab Was Hidden'
+                : this.engine.pauseReason === 'slow-tracking'
+                  ? 'Slow Tracking Detected'
+                  : this.engine.pauseReason === 'stream-ended'
+                    ? 'Camera Stream Ended'
+                    : 'Match Paused'
+
+      const needsReacquire =
+        !this.camera.isActive && !this.synthetic && (this.engine.pauseReason === 'tab-hidden' || this.engine.pauseReason === 'stream-ended')
+
+      overlay.innerHTML = `
+        <div></div>
+        <div class="stage-card" role="dialog" aria-modal="true" aria-label="${reasonTitle}">
+          <h2 class="display-title" style="margin:0 0 8px;">${reasonTitle}</h2>
+          ${this.engine.pauseDetail ? `<p style="margin:0 0 12px;color:var(--muted);">${this.engine.pauseDetail}</p>` : ''}
+          ${
+            this.engine.phase === 'recovering-track'
+              ? `<p style="margin:0 0 12px;color:var(--p1);">Hold steady in your lanes for 1 second to resume automatically…</p>`
+              : ''
+          }
+          ${
+            this.confirmAction
+              ? `<div class="panel" style="border-color:var(--gold);">
+                  <p style="margin:0 0 10px;"><strong>${
+                    this.confirmAction === 'restart'
+                      ? 'Restart this uncommitted match? Current round progress will be discarded.'
+                      : 'Leave this match? Uncommitted progress will be lost.'
+                  }</strong></p>
+                  <div class="row">
+                    <button class="btn btn-danger" data-autofocus data-act="confirm-yes">Yes, ${this.confirmAction === 'restart' ? 'Restart' : 'Leave'}</button>
+                    <button class="btn" data-act="confirm-no">Cancel</button>
+                  </div>
+                </div>`
+              : `<div class="row">
+                  ${
+                    needsReacquire
+                      ? `<button class="btn btn-primary" data-autofocus data-act="reacquire">Reconnect Camera & Resume</button>`
+                      : `<button class="btn btn-primary" data-autofocus data-act="resume">Resume (3s countdown)</button>`
+                  }
+                  <button class="btn" data-act="recal">Recalibrate</button>
+                  <button class="btn" data-act="restart">Restart</button>
+                  <button class="btn btn-danger" data-act="leave">Leave</button>
+                </div>`
+          }
+          <div data-long-pause ${this.engine.offerSetupOrExit ? '' : 'hidden'} style="margin-top:12px;color:var(--gold);font-size:14px;">
+            Still having trouble tracking? You can open Camera Setup or Leave safely.
+          </div>
+        </div>
+        <div></div>
+      `
+      overlay.querySelector('[data-act="resume"]')?.addEventListener('click', () => this.resumeMatch(false))
+      overlay.querySelector('[data-act="reacquire"]')?.addEventListener('click', async () => {
+        await this.startLiveCamera(this.camera.deviceId ?? undefined)
+        if (this.camera.isActive) this.resumeMatch(true)
+      })
+      overlay.querySelector('[data-act="recal"]')?.addEventListener('click', () => {
+        this.audio.stopMusic()
+        this.engine = null
+        this.startCalibration()
+      })
+      overlay.querySelector('[data-act="restart"]')?.addEventListener('click', () => {
+        this.confirmAction = 'restart'
+        this.renderUI()
+      })
+      overlay.querySelector('[data-act="leave"]')?.addEventListener('click', () => {
+        this.confirmAction = 'leave'
+        this.renderUI()
+      })
+      overlay.querySelector('[data-act="confirm-no"]')?.addEventListener('click', () => {
+        this.confirmAction = null
+        this.renderUI()
+      })
+      overlay.querySelector('[data-act="confirm-yes"]')?.addEventListener('click', () => {
+        const act = this.confirmAction
+        this.confirmAction = null
+        this.audio.stopMusic()
+        if (act === 'restart') this.startMatch(this.copycatSwapStarter)
+        else {
+          this.engine = null
+          this.go('choose')
+        }
+      })
+    } else if (this.engine.phase === 'countdown') {
+      overlay.innerHTML = `
+        <div></div>
+        <div class="stage-card" style="text-align:center;max-width:340px;">
+          <h2 class="display-title" data-resume-cd style="margin:0;">Resuming in ${Math.max(1, Math.ceil(this.engine.countdownMs / 1000))}…</h2>
+        </div>
+        <div></div>
+      `
+    }
+
+    this.uiLayer.append(overlay)
+  }
+
+  private renderResult() {
+    const res = this.lastResult
+    if (!res) {
+      this.go('home')
+      return
+    }
+    const g = GAMES[this.selectedGame]
+    const inCircuit = this.playMode === 'circuit' && this.circuit !== null
+    const inTournament = this.playMode === 'tournament' && this.tournament !== null
+    const activeTourMatch = inTournament ? getActiveMatch(this.tournament!) : null
+    const circuitDone = inCircuit && isCircuitFinished(this.circuit!)
+
+    const p1Title = inTournament && activeTourMatch?.p1 ? activeTourMatch.p1 : 'P1'
+    const p2Title = inTournament && activeTourMatch?.p2 ? activeTourMatch.p2 : 'P2'
+
+    const headline =
+      res.winner === 'P1'
+        ? `${p1Title} Wins!`
+        : res.winner === 'P2'
+          ? `${p2Title} Wins!`
+          : res.winner === 'team-success'
+            ? 'Team Cleared!'
+            : res.winner === 'team-retry'
+              ? 'Team Retry!'
+              : 'Draw!'
+
+    const fmtStats = (lane: Lane) =>
+      Object.entries(res.stats[lane] ?? {})
+        .map(([k, v]) => `${k.replace(/([A-Z])/g, ' $1')}: ${v}`)
+        .join(' · ')
+
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:760px;padding-top:28px;">
+        <div class="panel" style="text-align:center;">
+          <div class="pill" style="display:inline-block;margin-bottom:8px;">${g.key} · ${g.title}</div>
+          <h1 class="display-title" style="margin:0 0 8px;font-size:40px;" data-testid="result-headline">${headline}</h1>
+          <p style="margin:0;color:var(--muted);font-size:16px;">${res.reason}</p>
+
+          <div class="name-cards" style="margin:16px 0;">
+            <div class="name-card p1" style="${res.winner === 'P1' ? 'box-shadow:0 0 32px rgba(34,229,255,0.45);' : 'opacity:0.85;'}">
+              <div style="color:var(--p1);font-weight:900;letter-spacing:0.06em;">${p1Title}${res.winner === 'P1' ? ' · 🏆 WINNER' : ''}</div>
+              <div class="score-num tabular" style="margin:6px 0;">${res.scores.P1}</div>
+              <div style="font-size:13px;color:var(--muted);">${fmtStats('P1')}</div>
+            </div>
+            <div class="name-card p2" style="${res.winner === 'P2' ? 'box-shadow:0 0 32px rgba(255,138,31,0.45);' : 'opacity:0.85;'}">
+              <div style="color:var(--p2);font-weight:900;letter-spacing:0.06em;">${p2Title}${res.winner === 'P2' ? ' · 🏆 WINNER' : ''}</div>
+              <div class="score-num tabular" style="margin:6px 0;">${res.scores.P2}</div>
+              <div style="font-size:13px;color:var(--muted);">${fmtStats('P2')}</div>
+            </div>
+          </div>
+
+          ${
+            inCircuit && this.circuit
+              ? `<div class="panel" style="text-align:left;border-color:var(--p1);">
+                  <div class="row-between">
+                    <strong>Circuit Standings (${this.circuit.entries.length} / ${this.circuit.games.length})</strong>
+                    <span class="tabular" data-testid="circuit-standings">P1 ${this.circuit.standings.P1} – ${this.circuit.standings.P2} P2</span>
+                  </div>
+                  <p style="margin:8px 0 0;color:var(--gold);font-weight:700;" data-circuit-countdown>
+                    ${
+                      circuitDone
+                        ? 'Showing Circuit Champions in 5 s…'
+                        : `Hands-free: loading ${GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title} in 5 s…`
+                    }
+                  </p>
+                </div>`
+              : ''
+          }
+          ${
+            inTournament && activeTourMatch
+              ? `<div class="panel" style="text-align:left;">
+                  <div class="row-between">
+                    <strong>${activeTourMatch.suddenDeath ? '⚡ Sudden Death Tiebreaker!' : `Tournament Match (${activeTourMatch.gameIndex} / ${activeTourMatch.games.length})`}</strong>
+                    <span class="tabular">${activeTourMatch.p1} ${activeTourMatch.scores.P1} – ${activeTourMatch.scores.P2} ${activeTourMatch.p2}</span>
+                  </div>
+                </div>`
+              : ''
+          }
+
+          <div class="row" style="justify-content:center;margin-top:16px;">
+            ${
+              inTournament
+                ? `<button class="btn btn-primary" data-autofocus data-act="next-tournament">${
+                    activeTourMatch && !activeTourMatch.winner && activeTourMatch.gameIndex > 0
+                      ? activeTourMatch.suddenDeath
+                        ? '⚡ Play Sudden Death!'
+                        : `Next Game (${activeTourMatch.gameIndex + 1}/${activeTourMatch.games.length})`
+                      : 'View Tournament Bracket'
+                  }</button>`
+                : inCircuit
+                  ? `<button class="btn btn-primary" data-autofocus data-act="next-circuit">${circuitDone ? 'View Circuit Champions' : 'Next Game'}</button>`
+                  : `<button class="btn btn-primary" data-autofocus data-act="rematch">Rematch</button>`
+            }
+            <button class="btn" data-act="change-game">Change Game</button>
+            <button class="btn btn-danger" data-act="end">End Session</button>
+          </div>
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="next-tournament"]')?.addEventListener('click', () => {
+      if (!this.tournament) {
+        this.go('home')
+        return
+      }
+      const m = getActiveMatch(this.tournament)
+      if (m && m.gameIndex > 0 && !m.winner) {
+        this.selectedGame = m.games[m.gameIndex]
+        this.enterIntro('auto')
+      } else {
+        this.go('tournament-bracket')
+      }
+    })
+    wrap.querySelector('[data-act="rematch"]')?.addEventListener('click', () => {
+      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
+      this.enterReady()
+    })
+    const advanceCircuitNow = () => {
+      this.clearCircuitAutoNext()
+      if (!this.circuit) return
+      if (isCircuitFinished(this.circuit)) {
+        this.go('circuit-done')
+      } else {
+        this.circuit = advanceCircuit(this.circuit)
+        this.selectedGame = this.circuit.games[this.circuit.index]
+        this.enterIntro('ready')
+      }
+    }
+    wrap.querySelector('[data-act="next-circuit"]')?.addEventListener('click', advanceCircuitNow)
+    if (inCircuit && this.circuit) {
+      this.circuitAutoNextSec = 5
+      const nextGameTitle = circuitDone
+        ? ''
+        : GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title
+      this.circuitAutoNextTimer = window.setInterval(() => {
+        this.circuitAutoNextSec -= 1
+        const cdEl = wrap.querySelector('[data-circuit-countdown]')
+        if (this.circuitAutoNextSec <= 0) {
+          advanceCircuitNow()
+        } else if (cdEl) {
+          cdEl.textContent = circuitDone
+            ? `Showing Circuit Champions in ${this.circuitAutoNextSec} s…`
+            : `Hands-free: loading ${nextGameTitle} in ${this.circuitAutoNextSec} s…`
+        }
+      }, 1000)
+    }
+    wrap.querySelector('[data-act="change-game"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.go('choose')
+    })
+    wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
+    this.uiLayer.append(wrap)
+  }
+
+  private renderCircuitDone() {
+    if (!this.circuit) {
+      this.go('home')
+      return
+    }
+    const champ = circuitChampion(this.circuit)
+    const title = champ === 'joint' ? 'Joint Champions!' : `${champ} Wins the Circuit!`
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:800px;padding-top:28px;">
+        <div class="panel" style="text-align:center;">
+          <h1 class="display-title" style="margin:0 0 8px;font-size:42px;">${title}</h1>
+          <p class="tabular" style="font-size:22px;font-weight:800;margin:0 0 16px;" data-testid="final-standings">
+            Final Standings: P1 ${this.circuit.standings.P1} – ${this.circuit.standings.P2} P2
+          </p>
+          <table class="circuit-table">
+            <thead><tr><th>Game</th><th>Winner</th><th>Points</th></tr></thead>
+            <tbody>
+              ${this.circuit.entries
+                .map(
+                  (e) =>
+                    `<tr><td>${GAMES[e.gameId].title}</td><td>${e.result.winner.toUpperCase()}</td><td class="tabular">${e.points.P1}–${e.points.P2}</td></tr>`,
+                )
+                .join('')}
+            </tbody>
+          </table>
+          <div class="row" style="justify-content:center;margin-top:16px;">
+            <button class="btn btn-primary" data-autofocus data-act="new-circuit">Play Circuit Again</button>
+            <button class="btn" data-act="home">Home</button>
+            <button class="btn btn-danger" data-act="end">End Session</button>
+          </div>
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="new-circuit"]')?.addEventListener('click', () => {
+      const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+      this.circuit = createCircuit(this.settings.difficulty, this.settings.lowImpact, this.circuitDurationMin, this.circuitShuffle, undefined, chosen.length ? chosen : GAME_ORDER)
+      this.selectedGame = this.circuit.games[0]
+      this.enterIntro('auto')
+    })
+    wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
+    this.uiLayer.append(wrap)
+  }
+
+  private renderHowToPlay() {
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:860px;padding-top:28px;">
+        <div class="row-between" style="margin-bottom:16px;">
+          <h1 class="display-title" style="margin:0;">How to Play</h1>
+          <button class="btn btn-primary" data-autofocus data-act="back">Back</button>
+        </div>
+        <div class="panel">
+          <h3>Setup & Safety</h3>
+          <p>${UI.safetyNotice}</p>
+          <p style="color:var(--muted);">${UI.privacyNotice}</p>
+        </div>
+        <div class="panel">
+          <h3>The Six Games</h3>
+          ${GAME_ORDER.map(
+            (id) =>
+              `<p><strong>${GAMES[id].key} · ${GAMES[id].title}:</strong> ${GAMES[id].instruction} <em>(${GAMES[id].finish}. Low Impact: ${GAMES[id].lowImpactNote})</em></p>`,
+          ).join('')}
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    this.uiLayer.append(wrap)
+  }
+
+  private renderSettings() {
+    const s = this.settings
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:760px;padding-top:28px;">
+        <div class="row-between" style="margin-bottom:16px;">
+          <h1 class="display-title" style="margin:0;">Settings</h1>
+          <button class="btn btn-primary" data-autofocus data-act="back">Done</button>
+        </div>
+        <div class="panel">
+          <div class="row-between" style="margin-bottom:12px;">
+            <label class="toggle-label"><input type="checkbox" data-set="lowImpact" ${s.lowImpact ? 'checked' : ''} /> Low Impact (no jumps/kicks)</label>
+            <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> Reduced Motion</label>
+          </div>
+          <div class="row-between" style="margin-bottom:12px;">
+            <label class="toggle-label"><input type="checkbox" data-set="highContrast" ${s.highContrast ? 'checked' : ''} /> High Contrast</label>
+            <label class="toggle-label"><input type="checkbox" data-set="muted" ${s.muted ? 'checked' : ''} /> Mute All Audio</label>
+          </div>
+          <div style="margin-bottom:12px;">
+            <label style="display:block;margin-bottom:4px;">Music Volume: <span class="tabular">${Math.round(s.musicVolume * 100)}%</span></label>
+            <input type="range" min="0" max="1" step="0.05" value="${s.musicVolume}" data-range="musicVolume" style="width:100%;" />
+          </div>
+          <div style="margin-bottom:12px;">
+            <label style="display:block;margin-bottom:4px;">Effects Volume: <span class="tabular">${Math.round(s.sfxVolume * 100)}%</span></label>
+            <input type="range" min="0" max="1" step="0.05" value="${s.sfxVolume}" data-range="sfxVolume" style="width:100%;" />
+          </div>
+          <div style="margin-bottom:12px;">
+            <label style="display:block;margin-bottom:4px;">Rhythm Timing Offset: <span class="tabular">${s.timingOffsetMs} ms</span></label>
+            <input type="range" min="-200" max="200" step="5" value="${s.timingOffsetMs}" data-range="timingOffsetMs" style="width:100%;" />
+          </div>
+          <div class="row-between" style="margin-bottom:12px;">
+            <label>Pose Model
+              <select data-select="modelVariant">
+                <option value="full" ${s.modelVariant === 'full' ? 'selected' : ''}>Full (higher accuracy)</option>
+                <option value="lite" ${s.modelVariant === 'lite' ? 'selected' : ''}>Lite (faster on mobile)</option>
+              </select>
+            </label>
+            <label>Tracking Mode
+              <select data-select="providerMode">
+                <option value="full-frame" ${s.providerMode === 'full-frame' ? 'selected' : ''}>Full-Frame (2 poses)</option>
+                <option value="split-crop" ${s.providerMode === 'split-crop' ? 'selected' : ''}>Split-Crop (two halves)</option>
+              </select>
+            </label>
+          </div>
+          <div class="row-between">
+            <label class="toggle-label"><input type="checkbox" data-set="diagnostics" ${s.diagnostics ? 'checked' : ''} /> Developer Diagnostics Overlay</label>
+            <button class="btn btn-danger" data-act="reset-settings">Reset Settings</button>
+          </div>
+        </div>
+      </div>
+    `
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    wrap.querySelectorAll<HTMLInputElement>('[data-set]').forEach((el) =>
+      el.addEventListener('change', () => {
+        this.settingsStore.update({ [el.dataset.set!]: el.checked } as Partial<Settings>)
+      }),
+    )
+    wrap.querySelectorAll<HTMLInputElement>('[data-range]').forEach((el) =>
+      el.addEventListener('input', () => {
+        this.settingsStore.update({ [el.dataset.range!]: Number(el.value) } as Partial<Settings>)
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLSelectElement>('[data-select]').forEach((el) =>
+      el.addEventListener('change', () => {
+        const key = el.dataset.select as 'modelVariant' | 'providerMode'
+        this.settingsStore.update({ [key]: el.value } as Partial<Settings>)
+        // Recalibrate on provider change (PRD §3.1)
+        this.calibrations = {}
+        if (this.camera.isActive) void this.ensureLiveProvider()
+      }),
+    )
+    wrap.querySelector('[data-act="reset-settings"]')?.addEventListener('click', () => {
+      this.settingsStore.reset()
+      this.renderUI()
+    })
+    this.uiLayer.append(wrap)
+  }
+
+  // ---- Dev/E2E hook (stripped from production & https builds via __TEST_MODE_ALLOWED__) ----
+
+  private installDevHook() {
+    const api = {
+      enableSynthetic: () => this.enableSyntheticTestMode(),
+      autoCalibrate: () => this.autoCalibrateSynthetic(),
+      setAction: (lane: Lane, action: SyntheticAction) => this.synthetic?.setAction(lane, action),
+      setReverseOrder: (rev: boolean) => {
+        if (this.synthetic) this.synthetic.reverseOrder = rev
+      },
+      setThrottleMs: (ms: number) => {
+        if (this.synthetic) this.synthetic.throttleMs = ms
+      },
+      setTimeScale: (s: number) => clock.setScale(s),
+      getState: () => ({
+        screen: this.screen,
+        selectedGame: this.selectedGame,
+        playMode: this.playMode,
+        cameraActive: this.camera.isActive,
+        isTestMode: Boolean(this.synthetic),
+        enginePhase: this.engine?.phase ?? null,
+        pauseReason: this.engine?.pauseReason ?? null,
+        matchTimeMs: this.engine?.timeMs ?? 0,
+        lastResult: this.lastResult,
+        circuitStandings: this.circuit?.standings ?? null,
+      }),
+      /** Fast-forward match finish for E2E circuit verification using real game tick loop. */
+      fastStepMatch: (ms: number) => {
+        if (!this.engine) return
+        const steps = Math.ceil(ms / 16)
+        for (let i = 0; i < steps && this.engine.phase === 'playing'; i++) {
+          const now = clock.now() + i * 16
+          if (this.synthetic) {
+            const raw = this.synthetic.process(null, now)
+            if (raw) {
+              const dp = raw.poses.map((p) => toDisplayPose(p, raw.width, raw.height))
+              const { tracks } = this.laneTracker.update(dp, raw.captureMs, raw.width, raw.height)
+              const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
+              const p2 = this.filters.P2.update(tracks.P2, raw.captureMs)
+              this.engine.pushSample(raw.captureMs, { frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } })
+            }
+          }
+          this.engine.stepWall(16, true, { onEvent: (ev) => this.handleGameEvent(ev) })
+        }
+        if (this.engine.phase === 'finished' && this.engine.result) {
+          this.lastResult = this.engine.result
+          if (this.playMode === 'circuit' && this.circuit) {
+            this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
+          }
+          this.go('result')
+        }
+      },
+    }
+    ;(window as unknown as { __motionPartyTest?: typeof api }).__motionPartyTest = api
+  }
+
+  /** Expose SimulatorHost methods for the dedicated `/simulator` studio (never mounted on `/`). */
+  getSynthetic() {
+    return this.synthetic
+  }
+
+  enterSimulatedMatch(opts: { gameId: GameId; players: PlayerCount; difficulty: Difficulty; lowImpact: boolean }) {
+    this.playMode = 'quick'
+    this.playerCount = opts.players
+    this.selectedGame = opts.gameId
+    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact })
+    const startNow = () => {
+      this.autoCalibrateSynthetic()
+      this.startMatch(false)
+    }
+    if (!this.synthetic) {
+      void this.enableSyntheticTestMode().then(startNow)
+    } else {
+      startNow()
+    }
+  }
+
+  triggerStartIfReady() {
+    if (this.screen === 'ready') this.manualStartReady()
+  }
+
+  getSimSnapshot() {
+    return {
+      screen: this.screen,
+      selectedGame: this.selectedGame,
+      playerCount: this.playerCount,
+      enginePhase: this.engine?.phase ?? null,
+      matchTimeMs: this.engine?.timeMs ?? 0,
+      gameState: this.engine?.state ?? null,
+      calibrations: this.calibrations,
+    }
+  }
+
+  dispose() {
+    this.clearCircuitAutoNext()
+    if (this.rafId !== null) cancelAnimationFrame(this.rafId)
+    if (this.idleCheckTimer !== null) clearInterval(this.idleCheckTimer)
+    this.endSession()
+    this.audio.dispose()
+  }
+}

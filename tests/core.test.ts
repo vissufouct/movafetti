@@ -1,0 +1,252 @@
+import { describe as suite, expect, it } from 'vitest'
+import { angleDiff, circularMean, roundHalfUp } from '../src/core/geometry'
+import { describe, reflect, similarity } from '../src/core/similarity'
+import { LaneTracker } from '../src/core/lanes'
+import { TrackFilter } from '../src/core/filter'
+import { Calibrator, toLocal } from '../src/core/calibration'
+import { ReadinessController } from '../src/core/readiness'
+import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
+import { toDisplayPose } from '../src/core/landmarks'
+import { buildSyntheticPose, SYNTH_H, SYNTH_W } from '../src/providers/synthetic'
+import { fromDisplayPose } from '../src/core/landmarks'
+import type { Calibration } from '../src/core/calibration'
+import type { FrameInput, Game, GameInput, Lane, PlayerFrame } from '../src/core/types'
+import { MatchEngine } from '../src/core/engine'
+import { CIRCUIT_ORDER, GAME_ORDER } from '../src/core/types'
+
+export function makeTestCalibration(lane: Lane, scale = 1): Calibration {
+  const cal = new Calibrator(lane)
+  const filter = new TrackFilter(lane)
+  const mkFrame = (action: 'relaxed' | 'wide' | 'overhead', t: number): PlayerFrame => {
+    const pose = buildSyntheticPose(lane, { action, scale, confidence: 0.95 })!
+    return filter.update({ lane, valid: true, joints: pose }, t)
+  }
+  let t = 0
+  for (let i = 0; i < 60; i++, t += 33) cal.update(mkFrame('relaxed', t), t, SYNTH_W, SYNTH_H)
+  for (let i = 0; i < 45; i++, t += 33) cal.update(mkFrame('wide', t), t, SYNTH_W, SYNTH_H)
+  for (let i = 0; i < 45; i++, t += 33) cal.update(mkFrame('overhead', t), t, SYNTH_W, SYNTH_H)
+  const res = cal.result(SYNTH_W, SYNTH_H)
+  if (!res) throw new Error('Test calibration failed to finish')
+  return res
+}
+
+suite('PRD §3.4 geometry & pose similarity', () => {
+  it('handles circular angle difference (359° vs 1° = 2°) and halves-up rounding', () => {
+    expect(angleDiff(359, 1)).toBeCloseTo(2, 6)
+    expect(angleDiff(1, 359)).toBeCloseTo(2, 6)
+    expect(circularMean([359, 1])).toBeCloseTo(0, 4)
+    expect(roundHalfUp(74.5)).toBe(75)
+    expect(roundHalfUp(74.49)).toBe(74)
+  })
+
+  it('matches PRD example checks: identical=100, one limb 90° off=90', () => {
+    const base = {
+      torso: 90,
+      lUpperArm: 180, lForearm: 180,
+      rUpperArm: 0, rForearm: 0,
+      lThigh: 270, lShin: 270,
+      rThigh: 270, rShin: 270,
+    }
+    expect(similarity(base, base).score).toBe(100)
+    const oneOff = { ...base, lForearm: 90 }
+    expect(similarity(base, oneOff).score).toBeCloseTo(90, 6)
+  })
+
+  it('is scale- and translation-invariant and reflects cleanly', () => {
+    const p1 = buildSyntheticPose('P1', { action: 'star', scale: 0.85, confidence: 0.95 })!
+    const p2 = buildSyntheticPose('P2', { action: 'star', scale: 1.15, confidence: 0.95 })!
+    const d1 = describe(p1, 5).desc
+    const d2 = describe(p2, 5).desc
+    expect(similarity(d1, d2).score).toBeCloseTo(100, 4)
+    const ref = reflect(d1)
+    expect(similarity(ref, d2).score).toBeCloseTo(100, 4)
+  })
+})
+
+suite('A02: lane identity, order reversal, crossed hands and torso loss', () => {
+  it('keeps P1/P2 fixed when detector output order reverses or hands cross divider', () => {
+    const tracker = new LaneTracker()
+    const p1 = buildSyntheticPose('P1', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+    const p2 = buildSyntheticPose('P2', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+
+    // Acquire both lanes over 800 ms
+    let out = tracker.update([p1, p2], 0, SYNTH_W, SYNTH_H)
+    for (let t = 50; t <= 850; t += 50) {
+      out = tracker.update([p1, p2], t, SYNTH_W, SYNTH_H)
+    }
+    expect(out.report.ok).toBe(true)
+    expect(out.tracks.P1?.valid).toBe(true)
+    expect(out.tracks.P2?.valid).toBe(true)
+
+    // Reverse detector array order
+    const rev = tracker.update([p2, p1], 900, SYNTH_W, SYNTH_H)
+    expect(rev.report.ok).toBe(true)
+    expect(rev.tracks.P1!.joints.lHip.x).toBeLessThan(SYNTH_W * 0.5)
+    expect(rev.tracks.P2!.joints.rHip.x).toBeGreaterThan(SYNTH_W * 0.5)
+
+    // Cross hands across centre line — torsos stay on their own side
+    const p1Cross = buildSyntheticPose('P1', { action: 'cross-hands', scale: 1, confidence: 0.95 })!
+    const p2Cross = buildSyntheticPose('P2', { action: 'cross-hands', scale: 1, confidence: 0.95 })!
+    const crossed = tracker.update([p2Cross, p1Cross], 950, SYNTH_W, SYNTH_H)
+    expect(crossed.report.ok).toBe(true)
+    expect(crossed.report.frozen).toBe(false)
+
+    // Lose P2 torso -> P2 missing, report.ok false
+    const lost = tracker.update([p1], 1000, SYNTH_W, SYNTH_H)
+    expect(lost.report.ok).toBe(false)
+    expect(lost.tracks.P2).toBeUndefined()
+    expect(lost.tracks.P1?.valid).toBe(true)
+
+    // Return P2 -> recovers cleanly
+    const back = tracker.update([p1, p2], 1100, SYNTH_W, SYNTH_H)
+    expect(back.report.ok).toBe(true)
+  })
+
+  it('freezes if a torso enters the centre band for 250 ms', () => {
+    const tracker = new LaneTracker()
+    const p1 = buildSyntheticPose('P1', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+    const p2 = buildSyntheticPose('P2', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+    for (let t = 0; t <= 850; t += 50) tracker.update([p1, p2], t, SYNTH_W, SYNTH_H)
+
+    const p1Centre = buildSyntheticPose('P1', { action: 'centre', scale: 1, confidence: 0.95 })!
+    // Move P1 gradually into centre band so proximity still matches
+    const midPose = buildSyntheticPose('P1', { action: 'step-right', scale: 1, confidence: 0.95 })!
+    tracker.update([midPose, p2], 900, SYNTH_W, SYNTH_H)
+    tracker.update([p1Centre, p2], 950, SYNTH_W, SYNTH_H)
+    const frozen = tracker.update([p1Centre, p2], 1250, SYNTH_W, SYNTH_H)
+    expect(frozen.report.frozen).toBe(true)
+  })
+
+  it('mirrors raw coordinates once via toDisplayPose', () => {
+    const p1 = buildSyntheticPose('P1', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+    const raw = fromDisplayPose(p1, SYNTH_W, SYNTH_H)
+    const back = toDisplayPose(raw, SYNTH_W, SYNTH_H)
+    expect(back.nose.x).toBeCloseTo(p1.nose.x, 3)
+    expect(back.nose.y).toBeCloseTo(p1.nose.y, 3)
+  })
+})
+
+suite('Calibration & readiness', () => {
+  it('calibrates both players independently with local coordinates', () => {
+    const c1 = makeTestCalibration('P1', 1.0)
+    const c2 = makeTestCalibration('P2', 0.85)
+    expect(c1.H).toBeGreaterThan(c2.H)
+    const loc = toLocal(c1, { x: c1.neutralHipX, y: c1.F })
+    expect(loc.u).toBeCloseTo(0, 4)
+    expect(loc.v).toBeCloseTo(0, 4)
+  })
+
+  it('latches ready badges after 800 ms and counts down 3-2-1', () => {
+    const rc = new ReadinessController()
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const readyP1 = buildSyntheticPose('P1', { action: 'ready', scale: 1, confidence: 0.95 })!
+    const readyP2 = buildSyntheticPose('P2', { action: 'ready', scale: 1, confidence: 0.95 })!
+    let st = rc.update({ P1: null, P2: null }, 0)
+    for (let t = 50; t <= 1000; t += 50) {
+      st = rc.update(
+        {
+          P1: f1.update({ lane: 'P1', valid: true, joints: readyP1 }, t),
+          P2: f2.update({ lane: 'P2', valid: true, joints: readyP2 }, t),
+        },
+        t,
+      )
+    }
+    expect(st.lanes.P1.latched).toBe(true)
+    expect(st.lanes.P2.latched).toBe(true)
+    expect(st.countingDown).toBe(true)
+    expect(st.countdownDigit).toBe(3)
+  })
+})
+
+suite('A12: Party Circuit scoring & idempotency', () => {
+  it('scores 3 wins, 2 losses, 1 draw for P1 as 7–5 and commits each match ID once', () => {
+    const sixGames = [...CIRCUIT_ORDER, 'avatar-brawl' as const]
+    let c = createCircuit('standard', false, 6, false, 1, sixGames)
+    const outcomes: ('P1' | 'P2' | 'draw')[] = ['P1', 'P1', 'P1', 'P2', 'P2', 'draw']
+    c.games.forEach((g, idx) => {
+      const w = outcomes[idx]
+      const res = { winner: w, reason: 'test', scores: { P1: 1, P2: 0 }, stats: { P1: {}, P2: {} } }
+      const id = `match-${idx}`
+      c = commitCircuitMatch(c, id, g, res)
+      // Re-entering results with the same match ID must not double-count
+      c = commitCircuitMatch(c, id, g, res)
+      c = advanceCircuit(c)
+    })
+    expect(isCircuitFinished(c)).toBe(true)
+    expect(c.standings).toEqual({ P1: 7, P2: 5 })
+    expect(circuitChampion(c)).toBe('P1')
+  })
+
+  it('declares joint champions on equal totals', () => {
+    const sixGames = [...CIRCUIT_ORDER, 'avatar-brawl' as const]
+    let c = createCircuit('standard', false, 6, false, 1, sixGames)
+    const outcomes: ('P1' | 'P2' | 'draw')[] = ['P1', 'P2', 'P1', 'P2', 'draw', 'draw']
+    c.games.forEach((g, idx) => {
+      c = commitCircuitMatch(c, `m-${idx}`, g, {
+        winner: outcomes[idx],
+        reason: 'test',
+        scores: { P1: 0, P2: 0 },
+        stats: { P1: {}, P2: {} },
+      })
+    })
+    expect(c.standings).toEqual({ P1: 6, P2: 6 })
+    expect(circuitChampion(c)).toBe('joint')
+  })
+
+  it('includes all games by default, enforces 30s min per game, and supports custom selection + shuffling', () => {
+    const cAll = createCircuit('standard', false, 2, false) // 2 min is too low for 12 games -> clamped to >= 30s each
+    expect(cAll.games.length).toBe(GAME_ORDER.length)
+    expect(cAll.perGameMs).toBeGreaterThanOrEqual(30_000)
+    expect(cAll.totalDurationMin).toBe(6) // ceil(12 * 30 / 60) = 6 min
+    const sixGames = [...CIRCUIT_ORDER, 'avatar-brawl' as const]
+    const c3 = createCircuit('standard', false, 3, false, 1, sixGames)
+    expect(c3.perGameMs).toBe(30_000)
+    const cShuf = createCircuit('standard', false, 9, true, 42, sixGames)
+    expect(cShuf.perGameMs).toBe(90_000)
+    expect(cShuf.games.length).toBe(6)
+    expect([...cShuf.games].sort()).toEqual([...c3.games].sort())
+    expect(cShuf.games).not.toEqual(c3.games)
+  })
+})
+
+suite('A04 & A05: MatchEngine FPS independence and pause hygiene', () => {
+  it('produces identical outcome at 30 FPS and 60 FPS for the same timestamped trace', () => {
+    const counterGame: Game<{ count: number }, GameInput, object, { k: string }> = {
+      start: () => ({ count: 0 }),
+      tick: (s, inp, timeMs) => {
+        const count = s.count + inp.frames.length
+        const res =
+          timeMs >= 2000
+            ? { winner: 'P1' as const, reason: 'done', scores: { P1: count, P2: 0 }, stats: { P1: {}, P2: {} } }
+            : undefined
+        return { state: { count }, events: inp.frames.map((f) => ({ k: `f-${f.t}` })), result: res }
+      },
+    }
+    const frames: FrameInput[] = Array.from({ length: 40 }, (_, i) => ({
+      t: i * 50,
+      frameW: SYNTH_W,
+      frameH: SYNTH_H,
+      players: { P1: null, P2: null },
+    }))
+    const e30 = new MatchEngine(counterGame, {}, 1)
+    const e60 = new MatchEngine(counterGame, {}, 1)
+    const r30 = e30.replayTrace(frames, 30, 2100)
+    const r60 = e60.replayTrace(frames, 60, 2100)
+    expect(r30.result).toEqual(r60.result)
+    expect(r30.events.length).toBe(r60.events.length)
+  })
+
+  it('does not consume match time while paused (A03/A05)', () => {
+    const noop: Game<number, GameInput, object, never> = {
+      start: () => 0,
+      tick: (s) => ({ state: s + 1, events: [] }),
+    }
+    const eng = new MatchEngine(noop, {}, 1)
+    eng.stepWall(500, true)
+    const before = eng.timeMs
+    eng.pause('rotated')
+    eng.stepWall(5000, true)
+    expect(eng.timeMs).toBe(before)
+  })
+})

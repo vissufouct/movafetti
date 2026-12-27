@@ -1,0 +1,37 @@
+{
+  "name": "motion-party",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Local two-player augmented reality party games using one camera. All processing on-device.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "assets": "node scripts/setup-assets.mjs",
+    "predev": "npm run assets",
+    "dev": "vite",
+    "dev:https": "npm run assets && node scripts/make-cert.mjs && vite --host --mode https",
+    "prebuild": "npm run assets",
+    "build": "tsc --noEmit && vite build",
+    "build:e2e": "npm run assets && vite build --mode e2e --outDir dist-e2e",
+    "preview": "vite preview",
+    "preview:https": "node scripts/make-cert.mjs && vite preview --host --mode https",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "npm run build:e2e && playwright test",
+    "verify": "npm run typecheck && npm test && npm run build && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "1.5.0"
+  }
+}
