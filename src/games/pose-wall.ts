@@ -152,6 +152,7 @@ export type PoseWallConfig = {
   lowImpact: boolean
   calibrations: Record<Lane, Calibration>
   timeLimitMs?: number
+  soloPure?: boolean
 }
 
 export type PoseWallEvent =
@@ -376,7 +377,7 @@ export const poseWallGame: Game<PoseWallState, GameInput, PoseWallConfig, PoseWa
     // Feedback phase (1 s)
     if (timeMs >= prev.phaseStartMs + POSE_WALL_TUNING.feedbackMs) {
       const p1Dead = lanes.P1.lives <= 0
-      const p2Dead = lanes.P2.lives <= 0
+      const p2Dead = prev.config.soloPure ? false : lanes.P2.lives <= 0
       const timeUp = prev.config.timeLimitMs !== undefined && timeMs >= prev.config.timeLimitMs
       const lastWall = prev.wallIndex + 1 >= prev.order.length
 

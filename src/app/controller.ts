@@ -20,7 +20,9 @@ import {
   type PlayerCount,
   type PlayMode,
   type RhythmMode,
+  type SoloMode,
 } from '../core/session'
+import { HighScoreStore, isLowerScoreBetter, requiresOpponent } from '../core/highscores'
 import {
   createTournament,
   getActiveMatch,
@@ -71,7 +73,7 @@ import { bugSmashGame, validateBugPractice, type BugEvent } from '../games/bug-s
 import { skyJuggleGame, validateJugglePractice } from '../games/sky-juggle'
 import { poseMemoryGame, validateMemoryPractice } from '../games/pose-memory'
 import { jumpTugGame, validateTugPractice } from '../games/jump-tug'
-import { drawGameIntro, drawGamePreview, INTRO_DURATION_MS } from '../render/intro'
+import { drawGameIntro, drawGamePreview } from '../render/intro'
 import { launchWinnerConfetti } from '../render/confetti'
 import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
 import { MediaPipePoseProvider } from '../providers/mediapipe'
@@ -153,6 +155,10 @@ export class MotionPartyApp {
   private prevScreen: ScreenId = 'home'
   private playMode: PlayMode | 'tournament' = 'quick'
   private playerCount: PlayerCount = 2
+  private soloMode: SoloMode = 'pure'
+  private highScores = new HighScoreStore()
+  private lastSoloBest: { isNewBest: boolean; best: number; previousBest: number | null } | null = null
+  private lastSoloRecordedMatchId = ''
   private selectedGame: GameId = 'laser-dodge'
   private introStartMs = 0
   private rhythmMode: RhythmMode = 'versus'
@@ -578,6 +584,16 @@ export class MotionPartyApp {
     return !this.isOnline && this.playerCount === 1
   }
 
+  /** True when playing 1P Pure Solo (wide arena, no center divider, High Score chase). */
+  private get isPureSolo(): boolean {
+    return this.isSolo && this.soloMode === 'pure' && !requiresOpponent(this.selectedGame)
+  }
+
+  /** True when playing 1P against the Computer (CPU) opponent. */
+  private get isVsCpu(): boolean {
+    return this.isSolo && !this.isPureSolo
+  }
+
   private get hasCalibrations(): boolean {
     return this.isSolo ? Boolean(this.calibrations.P1) : Boolean(this.calibrations.P1 && this.calibrations.P2)
   }
@@ -701,9 +717,22 @@ export class MotionPartyApp {
 
   private introNext: 'auto' | 'ready' | 'home' | 'choose' = 'auto'
 
+  private get introWaitForHand(): boolean {
+    return (
+      (this.introNext === 'ready' || this.introNext === 'auto') &&
+      (this.camera.isActive || Boolean(this.synthetic)) &&
+      this.hasCalibrations
+    )
+  }
+
   private enterIntro(next: 'auto' | 'ready' | 'home' | 'choose' = 'auto') {
     this.introStartMs = clock.now()
     this.introNext = next
+    if (this.synthetic) {
+      this.synthetic.centerSolo = this.isPureSolo
+    }
+    this.readiness.reset()
+    this.lastCountdownDigit = null
     this.go('intro')
   }
 
@@ -731,6 +760,9 @@ export class MotionPartyApp {
   }
 
   private enterReady() {
+    if (this.synthetic) {
+      this.synthetic.centerSolo = this.isPureSolo
+    }
     this.readiness.reset()
     this.driftMonitors.P1.reset()
     this.driftMonitors.P2.reset()
@@ -756,9 +788,17 @@ export class MotionPartyApp {
       this.startCalibration()
       return
     }
+    const baseP1 = this.calibrations.P1
+    const adaptedP1: Calibration =
+      this.synthetic && this.isSolo
+        ? { ...baseP1, neutralHipX: this.isPureSolo ? baseP1.frameW * 0.5 : baseP1.frameW * 0.25 }
+        : baseP1
     const cals: Record<Lane, Calibration> = {
-      P1: this.calibrations.P1,
+      P1: adaptedP1,
       P2: this.isSolo ? this.cpuPartner.calibration : this.calibrations.P2!,
+    }
+    if (this.synthetic) {
+      this.synthetic.centerSolo = this.isPureSolo
     }
     this.cpuPartner.reset()
     const diff = onlineOverride?.difficulty ?? this.effectiveDifficulty
@@ -781,10 +821,10 @@ export class MotionPartyApp {
           : undefined)
     switch (this.selectedGame) {
       case 'pose-wall':
-        eng = new MatchEngine(poseWallGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        eng = new MatchEngine(poseWallGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs, soloPure: this.isPureSolo }, seed)
         break
       case 'laser-dodge':
-        eng = new MatchEngine(laserDodgeGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        eng = new MatchEngine(laserDodgeGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs, soloPure: this.isPureSolo }, seed)
         break
       case 'rhythm-strike': {
         const coop = this.playMode === 'quick' && this.rhythmMode === 'coop'
@@ -1012,9 +1052,11 @@ export class MotionPartyApp {
 
     const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, this.isSolo)
     const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
-    const p2 = this.isSolo
-      ? this.cpuPartner.sample(this.selectedGame, this.engine?.state ?? null, raw.captureMs, this.effectiveDifficulty)
-      : this.filters.P2.update(tracks.P2, raw.captureMs)
+    const p2 = this.isPureSolo
+      ? null
+      : this.isSolo
+        ? this.cpuPartner.sample(this.selectedGame, this.engine?.state ?? null, raw.captureMs, this.effectiveDifficulty)
+        : this.filters.P2.update(tracks.P2, raw.captureMs)
     this.lastFrame = { t: raw.captureMs, frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } }
 
     if (this.screen === 'play' && this.engine) {
@@ -1024,8 +1066,25 @@ export class MotionPartyApp {
 
   private tickStage(now: number, dtMs: number) {
     if (this.screen === 'intro') {
-      if (now - this.introStartMs >= INTRO_DURATION_MS) {
-        this.finishIntro()
+      if (this.introWaitForHand) {
+        const players = this.lastFrame?.players ?? { P1: null, P2: null }
+        const rs = this.readiness.update(players, now, this.isSolo)
+        if (rs.countdownDigit !== this.lastCountdownDigit) {
+          if (rs.countdownDigit !== null) this.audio.playSfx('countdown')
+          this.lastCountdownDigit = rs.countdownDigit
+        }
+        if (rs.started) {
+          this.startMatch(this.copycatSwapStarter)
+        }
+        return
+      }
+      // Keep How-to-Play animation looping continuously until the player raises a hand (if camera active) or clicks Continue
+      if ((this.camera.isActive || this.synthetic) && (this.introNext === 'auto' || this.introNext === 'ready')) {
+        const players = this.lastFrame?.players ?? { P1: null, P2: null }
+        const rs = this.readiness.update(players, now, this.isSolo)
+        if (rs.lanes.P1.latched && (this.isSolo || rs.lanes.P2.latched)) {
+          this.finishIntro()
+        }
       }
       return
     }
@@ -1268,6 +1327,12 @@ export class MotionPartyApp {
 
       if (this.engine.phase === 'finished' && this.engine.result) {
         this.lastResult = this.engine.result
+        if (this.isPureSolo && this.lastSoloRecordedMatchId !== this.currentMatchId) {
+          this.lastSoloRecordedMatchId = this.currentMatchId
+          this.lastSoloBest = this.highScores.record(this.selectedGame, this.engine.result.scores.P1)
+        } else if (!this.isPureSolo) {
+          this.lastSoloBest = null
+        }
         if (this.playMode === 'circuit' && this.circuit) {
           this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
         } else if (this.playMode === 'tournament' && this.tournament && this.tournamentRecordedMatchId !== this.currentMatchId) {
@@ -1317,6 +1382,11 @@ export class MotionPartyApp {
             rttMs: this.onlineMetrics.rttMs,
           }
         : undefined
+    const soloHud = this.isPureSolo
+      ? { pureSolo: true, bestScore: this.highScores.get(this.selectedGame) }
+      : this.isVsCpu
+        ? { pureSolo: false, bestScore: null, p1Label: 'YOU', p2Label: 'CPU' }
+        : undefined
     const rc = {
       ctx: this.stageCtx,
       viewW: this.stageCanvas.width,
@@ -1331,6 +1401,7 @@ export class MotionPartyApp {
       particles: this.particles,
       dtS,
       online: onlineRender,
+      soloHud,
     }
     const rect = drawStageBackground(rc)
     if (onlineRender) {
@@ -1370,7 +1441,10 @@ export class MotionPartyApp {
       drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
       if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
     } else if (this.screen === 'intro') {
-      drawGameIntro(rc.ctx, rect, this.selectedGame, clock.now() - this.introStartMs, this.isSolo)
+      const rs = this.introWaitForHand
+        ? this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
+        : undefined
+      drawGameIntro(rc.ctx, rect, this.selectedGame, clock.now() - this.introStartMs, this.isSolo, rs)
     } else if (this.screen === 'ready') {
       const rs: ReadyState = this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
       if (this.synthetic) {
@@ -1464,16 +1538,18 @@ export class MotionPartyApp {
   /** Fast synthetic calibration helper for dev/e2e testing. */
   autoCalibrateSynthetic() {
     if (!this.synthetic) return
-    const run = (lane: Lane): Calibration => {
+    const pureSolo = this.isPureSolo
+    this.synthetic.centerSolo = pureSolo
+    const run = (lane: Lane, centerX?: number, solo = false): Calibration => {
       const cal = new Calibrator(lane)
       const f = new TrackFilter(lane)
       let t = 0
       const step = (a: SyntheticAction, n: number) => {
         for (let i = 0; i < n; i++, t += 33) {
-          const pose = buildSyntheticPose(lane, { action: a, scale: 1, confidence: 0.95 })
+          const pose = buildSyntheticPose(lane, { action: a, scale: 1, confidence: 0.95 }, centerX)
           if (!pose) continue
           const pf = f.update({ lane, valid: true, joints: pose }, t)
-          cal.update(pf, t, SYNTH_W, SYNTH_H)
+          cal.update(pf, t, SYNTH_W, SYNTH_H, solo)
         }
       }
       step('relaxed', 55)
@@ -1481,7 +1557,10 @@ export class MotionPartyApp {
       step('overhead', 40)
       return cal.result(SYNTH_W, SYNTH_H)!
     }
-    this.calibrations = { P1: run('P1'), P2: run('P2') }
+    this.calibrations = {
+      P1: run('P1', pureSolo ? SYNTH_W * 0.5 : undefined, pureSolo),
+      P2: pureSolo ? this.cpuPartner.calibration : run('P2'),
+    }
     this.enterReady()
   }
 
@@ -1696,6 +1775,14 @@ export class MotionPartyApp {
               <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">1 Player</button>
               <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">2 Players</button>
             </div>
+            ${
+              this.playerCount === 1
+                ? `<div class="seg-group" role="group" aria-label="Solo play style">
+                    <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">Pure Solo</button>
+                    <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">Vs Computer</button>
+                  </div>`
+                : ''
+            }
             <button class="btn btn-primary" data-autofocus data-act="quick">Quick Play</button>
             <button class="btn btn-accent" data-act="circuit">Party Circuit</button>
             <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 Tournament</button>
@@ -1731,6 +1818,12 @@ export class MotionPartyApp {
     `
     wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
       b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-solo-mode]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.soloMode = b.dataset.soloMode as SoloMode
+        this.renderUI()
+      }),
     )
     wrap.querySelector('[data-act="quick"]')?.addEventListener('click', () => {
       this.playMode = 'quick'
@@ -1957,6 +2050,12 @@ export class MotionPartyApp {
     )
     wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
       b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-solo-mode]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.soloMode = b.dataset.soloMode as SoloMode
+        this.renderUI()
+      }),
     )
     wrap.querySelectorAll<HTMLElement>('[data-cdur]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -2572,8 +2671,10 @@ export class MotionPartyApp {
 
   private renderIntro() {
     const g = GAMES[this.selectedGame]
-    const nextLabel =
-      this.introNext === 'ready'
+    const waitHand = this.introWaitForHand
+    const nextLabel = waitHand
+      ? 'Start Countdown Now'
+      : this.introNext === 'ready'
         ? 'Skip to Arena'
         : this.introNext === 'home'
           ? 'Done'
@@ -2583,14 +2684,14 @@ export class MotionPartyApp {
               ? 'Continue to Camera Setup'
               : !this.hasCalibrations
                 ? 'Continue to Calibration'
-                : 'Skip to Arena'
+                : 'Start Countdown Now'
     const overlay = document.createElement('div')
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
       <div></div>
       <div></div>
       <div class="stage-bottom-bar">
-        <span><strong>${g.title}</strong> — Watch how to play…</span>
+        <span><strong>${g.title}</strong> — ${waitHand ? '✋ Raise your hand to start the countdown!' : 'Watch how to play…'}</span>
         ${this.introNext === 'home' ? '<button class="btn btn-primary" data-autofocus data-act="play-from-demo">Play This Game</button>' : ''}
         <button class="btn ${this.introNext === 'home' ? '' : 'btn-primary'}" ${this.introNext === 'home' ? '' : 'data-autofocus'} data-act="skip-intro">${nextLabel}</button>
         ${this.introNext === 'auto' ? '<button class="btn" data-act="back-intro">Back</button>' : ''}
@@ -2600,7 +2701,13 @@ export class MotionPartyApp {
       this.playMode = 'quick'
       this.go('choose')
     })
-    overlay.querySelector('[data-act="skip-intro"]')?.addEventListener('click', () => this.finishIntro())
+    overlay.querySelector('[data-act="skip-intro"]')?.addEventListener('click', () => {
+      if (this.introWaitForHand) {
+        this.manualStartReady()
+      } else {
+        this.finishIntro()
+      }
+    })
     overlay.querySelector('[data-act="back-intro"]')?.addEventListener('click', () => this.go('choose'))
     this.uiLayer.append(overlay)
   }
@@ -2756,17 +2863,28 @@ export class MotionPartyApp {
 
     const p1Title = this.isOnline
       ? this.playerNameForLane('P1')
-      : inTournament && activeTourMatch?.p1
-        ? activeTourMatch.p1
-        : 'P1'
+      : this.isVsCpu
+        ? 'YOU'
+        : inTournament && activeTourMatch?.p1
+          ? activeTourMatch.p1
+          : 'P1'
     const p2Title = this.isOnline
       ? this.playerNameForLane('P2')
-      : inTournament && activeTourMatch?.p2
-        ? activeTourMatch.p2
-        : 'P2'
+      : this.isVsCpu
+        ? 'CPU'
+        : inTournament && activeTourMatch?.p2
+          ? activeTourMatch.p2
+          : 'P2'
 
-    const headline =
-      res.winner === 'P1'
+    const pureSolo = this.isPureSolo && !inCircuit && !inTournament && !this.isOnline
+    const soloBest = this.lastSoloBest
+    const lowerBetter = isLowerScoreBetter(this.selectedGame)
+
+    const headline = pureSolo
+      ? soloBest?.isNewBest
+        ? '🏆 NEW HIGH SCORE!'
+        : 'GREAT SOLO RUN!'
+      : res.winner === 'P1'
         ? `${p1Title} Wins!`
         : res.winner === 'P2'
           ? `${p2Title} Wins!`
@@ -2790,18 +2908,37 @@ export class MotionPartyApp {
           <h1 class="display-title" style="margin:0 0 8px;font-size:40px;" data-testid="result-headline">${headline}</h1>
           <p style="margin:0;color:var(--muted);font-size:16px;">${res.reason}</p>
 
-          <div class="name-cards" style="margin:16px 0;">
-            <div class="name-card p1" style="${res.winner === 'P1' ? 'box-shadow:0 0 32px rgba(34,229,255,0.45);' : 'opacity:0.85;'}">
-              <div style="color:var(--p1);font-weight:900;letter-spacing:0.06em;">${p1Title}${res.winner === 'P1' ? ' · 🏆 WINNER' : ''}</div>
-              <div class="score-num tabular" style="margin:6px 0;">${res.scores.P1}</div>
-              <div style="font-size:13px;color:var(--muted);">${fmtStats('P1')}</div>
-            </div>
-            <div class="name-card p2" style="${res.winner === 'P2' ? 'box-shadow:0 0 32px rgba(255,138,31,0.45);' : 'opacity:0.85;'}">
-              <div style="color:var(--p2);font-weight:900;letter-spacing:0.06em;">${p2Title}${res.winner === 'P2' ? ' · 🏆 WINNER' : ''}</div>
-              <div class="score-num tabular" style="margin:6px 0;">${res.scores.P2}</div>
-              <div style="font-size:13px;color:var(--muted);">${fmtStats('P2')}</div>
-            </div>
-          </div>
+          ${
+            pureSolo
+              ? `<div class="name-cards" style="grid-template-columns:1fr;max-width:420px;margin:16px auto;">
+                  <div class="name-card p1" style="box-shadow:0 0 36px rgba(34,229,255,0.45);">
+                    <div style="color:var(--p1);font-weight:900;letter-spacing:0.08em;">SOLO · ${lowerBetter ? 'FEWEST HITS' : 'HIGH SCORE'}</div>
+                    <div class="score-num tabular" style="margin:6px 0;font-size:52px;">${res.scores.P1}</div>
+                    <div style="font-size:15px;font-weight:800;color:var(--gold);margin-bottom:6px;">
+                      ${
+                        soloBest?.isNewBest
+                          ? soloBest.previousBest !== null
+                            ? `🏆 NEW RECORD! (Previous Best: ${soloBest.previousBest})`
+                            : '🏆 FIRST PERSONAL BEST!'
+                          : `Personal Best: ${soloBest?.best ?? res.scores.P1}`
+                      }
+                    </div>
+                    <div style="font-size:13px;color:var(--muted);">${fmtStats('P1')}</div>
+                  </div>
+                </div>`
+              : `<div class="name-cards" style="margin:16px 0;">
+                  <div class="name-card p1" style="${res.winner === 'P1' ? 'box-shadow:0 0 32px rgba(34,229,255,0.45);' : 'opacity:0.85;'}">
+                    <div style="color:var(--p1);font-weight:900;letter-spacing:0.06em;">${p1Title}${res.winner === 'P1' ? ' · 🏆 WINNER' : ''}</div>
+                    <div class="score-num tabular" style="margin:6px 0;">${res.scores.P1}</div>
+                    <div style="font-size:13px;color:var(--muted);">${fmtStats('P1')}</div>
+                  </div>
+                  <div class="name-card p2" style="${res.winner === 'P2' ? 'box-shadow:0 0 32px rgba(255,138,31,0.45);' : 'opacity:0.85;'}">
+                    <div style="color:var(--p2);font-weight:900;letter-spacing:0.06em;">${p2Title}${res.winner === 'P2' ? ' · 🏆 WINNER' : ''}</div>
+                    <div class="score-num tabular" style="margin:6px 0;">${res.scores.P2}</div>
+                    <div style="font-size:13px;color:var(--muted);">${fmtStats('P2')}</div>
+                  </div>
+                </div>`
+          }
 
           ${
             inCircuit && this.circuit
@@ -2863,8 +3000,12 @@ export class MotionPartyApp {
             ${
               this.isOnline
                 ? ''
-                : `<button class="btn" data-act="change-game">Change Game</button>
-                   <button class="btn btn-danger" data-act="end">End Session</button>`
+                : pureSolo
+                  ? `<button class="btn btn-accent" data-act="solo-vs-cpu">Challenge Computer (Vs CPU)</button>
+                     <button class="btn" data-act="change-game">Change Game</button>
+                     <button class="btn btn-danger" data-act="end">End Session</button>`
+                  : `<button class="btn" data-act="change-game">Change Game</button>
+                     <button class="btn btn-danger" data-act="end">End Session</button>`
             }
           </div>
         </div>
@@ -2927,6 +3068,10 @@ export class MotionPartyApp {
       this.playMode = 'quick'
       this.go('choose')
     })
+    wrap.querySelector('[data-act="solo-vs-cpu"]')?.addEventListener('click', () => {
+      this.soloMode = 'cpu'
+      this.enterReady()
+    })
     wrap.querySelector('[data-act="online-rematch"]')?.addEventListener('click', () => {
       if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
       this.launchOnlineMatch()
@@ -2938,7 +3083,9 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="online-leave"]')?.addEventListener('click', () => this.leaveOnlineRoom())
     wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
     this.uiLayer.append(wrap)
-    if (res.winner === 'P1' || res.winner === 'P2' || res.winner === 'team-success') {
+    if (pureSolo && soloBest?.isNewBest) {
+      this.stopConfetti = launchWinnerConfetti(this.root, 'both', this.settings.reducedMotion)
+    } else if (!pureSolo && (res.winner === 'P1' || res.winner === 'P2' || res.winner === 'team-success')) {
       const target = res.winner === 'P1' ? 'left' : res.winner === 'P2' ? 'right' : 'both'
       this.stopConfetti = launchWinnerConfetti(this.root, target, this.settings.reducedMotion)
     }
@@ -3185,19 +3332,102 @@ export class MotionPartyApp {
     return this.synthetic
   }
 
-  enterSimulatedMatch(opts: { gameId: GameId; players: PlayerCount; difficulty: Difficulty; lowImpact: boolean }) {
+  enterSimulatedMatch(opts: {
+    gameId: GameId
+    players: PlayerCount
+    soloMode: SoloMode
+    difficulty: Difficulty
+    lowImpact: boolean
+    smallRoom: boolean
+  }) {
     this.playMode = 'quick'
+    this.circuit = null
     this.playerCount = opts.players
+    this.soloMode = opts.soloMode
     this.selectedGame = opts.gameId
-    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact })
+    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact, smallRoom: opts.smallRoom })
     const startNow = () => {
       this.autoCalibrateSynthetic()
-      this.startMatch(false)
+      this.enterIntro('ready')
     }
     if (!this.synthetic) {
       void this.enableSyntheticTestMode().then(startNow)
     } else {
       startNow()
+    }
+  }
+
+  enterSimulatedCircuit(opts: {
+    players: PlayerCount
+    soloMode: SoloMode
+    difficulty: Difficulty
+    lowImpact: boolean
+  }) {
+    this.playMode = 'circuit'
+    this.playerCount = opts.players
+    this.soloMode = opts.soloMode
+    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact })
+    const sampleGames: GameId[] = ['laser-dodge', 'punch-lines', 'pose-memory']
+    this.circuit = createCircuit(opts.difficulty, opts.lowImpact, 2, false, undefined, sampleGames)
+    this.selectedGame = this.circuit.games[0]
+    const startNow = () => {
+      this.autoCalibrateSynthetic()
+      this.enterIntro('ready')
+    }
+    if (!this.synthetic) {
+      void this.enableSyntheticTestMode().then(startNow)
+    } else {
+      startNow()
+    }
+  }
+
+  openSimulatedOnlineLobby() {
+    const openNow = () => {
+      this.playMode = 'quick'
+      this.playerCount = 2
+      this.go('online-lobby')
+    }
+    if (!this.synthetic) {
+      void this.enableSyntheticTestMode().then(openNow)
+    } else {
+      openNow()
+    }
+  }
+
+  fastFinishSimulatedMatch() {
+    if (!this.engine || this.screen !== 'play') return
+    if (this.engine.phase === 'paused') this.resumeMatch()
+    const maxSteps = Math.ceil(95_000 / 16)
+    for (let i = 0; i < maxSteps && this.engine.phase !== 'finished'; i++) {
+      const now = clock.now() + i * 16
+      if (this.synthetic) {
+        const raw = this.synthetic.process(null, now)
+        if (raw) {
+          const dp = raw.poses.map((p) => toDisplayPose(p, raw.width, raw.height))
+          const { tracks } = this.laneTracker.update(dp, raw.captureMs, raw.width, raw.height, this.isSolo)
+          const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
+          const p2 = this.isPureSolo
+            ? null
+            : this.isSolo
+              ? this.cpuPartner.sample(this.selectedGame, this.engine.state, raw.captureMs, this.effectiveDifficulty)
+              : this.filters.P2.update(tracks.P2, raw.captureMs)
+          this.engine.pushSample(raw.captureMs, { frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } })
+        }
+      }
+      this.engine.stepWall(16, true, { onEvent: (ev) => this.handleGameEvent(ev) })
+    }
+    if (this.engine.phase === 'finished' && this.engine.result) {
+      this.lastResult = this.engine.result
+      if (this.isPureSolo && this.lastSoloRecordedMatchId !== this.currentMatchId) {
+        this.lastSoloRecordedMatchId = this.currentMatchId
+        this.lastSoloBest = this.highScores.record(this.selectedGame, this.engine.result.scores.P1)
+      } else if (!this.isPureSolo) {
+        this.lastSoloBest = null
+      }
+      if (this.playMode === 'circuit' && this.circuit) {
+        this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
+      }
+      this.go('result')
     }
   }
 
@@ -3210,10 +3440,12 @@ export class MotionPartyApp {
       screen: this.screen,
       selectedGame: this.selectedGame,
       playerCount: this.playerCount,
+      soloMode: this.soloMode,
       enginePhase: this.engine?.phase ?? null,
       matchTimeMs: this.engine?.timeMs ?? 0,
       gameState: this.engine?.state ?? null,
       calibrations: this.calibrations,
+      bestScore: this.highScores.get(this.selectedGame),
     }
   }
 

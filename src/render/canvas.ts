@@ -16,7 +16,7 @@ import { cueTargetPx, RHYTHM_TUNING } from '../games/rhythm-strike'
 import type { CopycatState } from '../games/pose-copycat'
 import { COPYCAT_TUNING } from '../games/pose-copycat'
 import type { VolleyState } from '../games/puppet-volley'
-import { contactRadius, courtToDisplay, forecastBall, VOLLEY_TUNING } from '../games/puppet-volley'
+import { courtToDisplay, forecastBall, VOLLEY_TUNING } from '../games/puppet-volley'
 import type { BrawlState, FighterState } from '../games/avatar-brawl'
 import { BRAWL_TUNING } from '../games/avatar-brawl'
 import type { LavaState } from '../games/lava-circle'
@@ -87,6 +87,13 @@ export type OnlineRenderInfo = {
   rttMs: number | null
 }
 
+export type SoloHudInfo = {
+  pureSolo: boolean
+  bestScore: number | null
+  p1Label?: string
+  p2Label?: string
+}
+
 export type RenderContext = {
   ctx: CanvasRenderingContext2D
   viewW: number
@@ -101,7 +108,11 @@ export type RenderContext = {
   particles: ParticleSystem
   dtS: number
   online?: OnlineRenderInfo
+  soloHud?: SoloHudInfo
 }
+
+let activeSoloHud: SoloHudInfo | undefined
+const activeLanes = (): readonly Lane[] => (activeSoloHud?.pureSolo ? ['P1'] : LANES)
 
 /** Draw the mirrored contain-fit live camera video (or synthetic studio backdrop in test mode). */
 export function drawStageBackground(rc: RenderContext): ContentRect {
@@ -349,6 +360,7 @@ export function drawRemoteNeonAvatar(
 
 /** Draw the centre lane divider line inside the content rectangle. */
 export function drawCentreDivider(ctx: CanvasRenderingContext2D, rect: ContentRect) {
+  if (activeSoloHud?.pureSolo) return
   const cx = rect.x + rect.w / 2
   ctx.save()
   ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)'
@@ -399,6 +411,45 @@ export function drawLiveSkeleton(
   ctx.restore()
 }
 
+/**
+ * High-contrast, distance-readable heads-up callout pill scaled to canvas height
+ * so cues stay unmistakably readable from 2–3 m away on laptops and phones.
+ */
+function drawCuePill(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  cx: number,
+  cy: number,
+  text: string,
+  accent: string,
+  bg = 'rgba(8, 13, 24, 0.92)',
+) {
+  const fontSize = Math.max(22, Math.round(rect.h * 0.042))
+  ctx.save()
+  ctx.font = `italic 900 ${fontSize}px "Arial Black", Impact, system-ui, sans-serif`
+  const tw = ctx.measureText(text).width
+  const padX = Math.round(fontSize * 0.85)
+  const ph = Math.round(fontSize * 1.65)
+  const pw = tw + padX * 2
+  const px = Math.max(rect.x + 8, Math.min(rect.x + rect.w - pw - 8, cx - pw / 2))
+  const py = Math.max(rect.y + rect.h * 0.14, Math.min(rect.y + rect.h - ph - 8, cy - ph / 2))
+  ctx.shadowColor = accent
+  ctx.shadowBlur = 16
+  ctx.fillStyle = bg
+  ctx.strokeStyle = accent
+  ctx.lineWidth = Math.max(3, Math.round(rect.h * 0.005))
+  ctx.beginPath()
+  ctx.roundRect(px, py, pw, ph, ph * 0.45)
+  ctx.fill()
+  ctx.stroke()
+  ctx.shadowBlur = 0
+  ctx.fillStyle = '#ffffff'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(text, px + pw / 2, py + ph / 2)
+  ctx.restore()
+}
+
 /** Shared top 12% HUD bar matching the neon angled badge hierarchy of the reference PNGs. */
 function drawTopHud(
   ctx: CanvasRenderingContext2D,
@@ -441,14 +492,24 @@ function drawTopHud(
     ctx.fillText(centreSub, rect.x + rect.w / 2, sy + subH / 2)
   }
 
+  const isPureSolo = Boolean(activeSoloHud?.pureSolo)
+  const leftLabel = isPureSolo ? 'SOLO' : (activeSoloHud?.p1Label ?? 'P1')
+  const rightLabel = isPureSolo ? 'BEST' : (activeSoloHud?.p2Label ?? 'P2')
+  const rightValue = isPureSolo
+    ? activeSoloHud?.bestScore !== null && activeSoloHud?.bestScore !== undefined
+      ? String(activeSoloHud.bestScore)
+      : '—'
+    : p2Text
+  const rightAccent = isPureSolo ? GOLD : P2_COLOR
+
   // P1 & P2 badges scaled proportionally to rect.w/hudH (works identically on 1× and 2× Retina!)
   const bw = rect.w * 0.28
   const bh = hudH * 0.72
   const by = rect.y + (hudH - bh) / 2
   const padX = Math.max(14, bh * 0.28)
-  const labelFontSize = Math.round(bh * 0.46)
+  const labelFontSize = Math.round(bh * 0.42)
   ctx.font = `900 ${labelFontSize}px system-ui, sans-serif`
-  const labelW = ctx.measureText('P1').width
+  const labelW = Math.max(ctx.measureText(leftLabel).width, ctx.measureText(rightLabel).width)
   const valFontSize = (txt: string) => {
     let sz = Math.round(bh * 0.44)
     ctx.font = `900 ${sz}px system-ui, sans-serif`
@@ -460,7 +521,7 @@ function drawTopHud(
     return sz
   }
 
-  // P1 badge (left)
+  // Left badge (P1 / YOU / SOLO)
   ctx.fillStyle = 'rgba(15, 23, 42, 0.88)'
   ctx.strokeStyle = P1_COLOR
   ctx.lineWidth = Math.max(2.5, bh * 0.04)
@@ -471,28 +532,28 @@ function drawTopHud(
   ctx.fillStyle = P1_COLOR
   ctx.font = `900 ${labelFontSize}px system-ui, sans-serif`
   ctx.textAlign = 'left'
-  ctx.fillText('P1', rect.x + padX * 2, by + bh / 2)
+  ctx.fillText(leftLabel, rect.x + padX * 2, by + bh / 2)
   ctx.fillStyle = '#ffffff'
   ctx.font = `900 ${valFontSize(p1Text)}px system-ui, sans-serif`
   ctx.textAlign = 'right'
   ctx.fillText(p1Text, rect.x + padX + bw - padX, by + bh / 2)
 
-  // P2 badge (right)
+  // Right badge (P2 / CPU / BEST)
   const rx = rect.x + rect.w - padX - bw
   ctx.fillStyle = 'rgba(15, 23, 42, 0.88)'
-  ctx.strokeStyle = P2_COLOR
+  ctx.strokeStyle = rightAccent
   ctx.beginPath()
   ctx.roundRect(rx, by, bw, bh, bh * 0.18)
   ctx.fill()
   ctx.stroke()
-  ctx.fillStyle = P2_COLOR
+  ctx.fillStyle = rightAccent
   ctx.font = `900 ${labelFontSize}px system-ui, sans-serif`
   ctx.textAlign = 'right'
-  ctx.fillText('P2', rx + bw - padX, by + bh / 2)
+  ctx.fillText(rightLabel, rx + bw - padX, by + bh / 2)
   ctx.fillStyle = '#ffffff'
-  ctx.font = `900 ${valFontSize(p2Text)}px system-ui, sans-serif`
+  ctx.font = `900 ${valFontSize(rightValue)}px system-ui, sans-serif`
   ctx.textAlign = 'left'
-  ctx.fillText(p2Text, rx + padX, by + bh / 2)
+  ctx.fillText(rightValue, rx + padX, by + bh / 2)
   ctx.restore()
 }
 
@@ -807,6 +868,89 @@ export function drawReadyOverlay(
 }
 
 /** Draw the active game's Canvas 2D AR overlay. */
+/**
+ * Uniform tracked-joint circle overlay across ALL 12 games:
+ * Draws crisp glowing rings around ONLY the body points that are active/valid
+ * for the current game (and respects Low Impact mode), so players immediately
+ * see which limbs/joints are tracked live.
+ */
+function activeJointsForGame(gameId: GameId, lowImpact: boolean): readonly JointName[] {
+  switch (gameId) {
+    case 'puppet-volley':
+    case 'sky-juggle':
+      return lowImpact ? ['lWrist', 'rWrist'] : ['lWrist', 'rWrist', 'lKnee', 'rKnee', 'lAnkle', 'rAnkle']
+    case 'bug-smash':
+    case 'rhythm-strike':
+    case 'avatar-brawl':
+      return lowImpact ? ['lWrist', 'rWrist'] : ['lWrist', 'rWrist', 'lAnkle', 'rAnkle']
+    case 'jump-tug':
+      return lowImpact ? ['lWrist', 'rWrist'] : ['lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'lava-circle':
+      return ['lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'laser-dodge':
+      return ['nose', 'lWrist', 'rWrist', 'lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'punch-lines':
+      return ['nose', 'lShoulder', 'rShoulder', 'lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'pose-wall':
+    case 'pose-copycat':
+    case 'pose-memory':
+      return lowImpact
+        ? ['lElbow', 'rElbow', 'lWrist', 'rWrist']
+        : ['lElbow', 'rElbow', 'lWrist', 'rWrist', 'lKnee', 'rKnee', 'lAnkle', 'rAnkle']
+  }
+}
+
+function drawTrackedJointCircles(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  frame: FrameInput | null,
+  gameId: GameId,
+  calibrations: Record<Lane, Calibration>,
+  lowImpact: boolean,
+  flashHit?: { lane: Lane; joint: JointName } | null,
+) {
+  if (!frame) return
+  const joints = activeJointsForGame(gameId, lowImpact)
+  for (const lane of activeLanes()) {
+    const pf = frame.players[lane]
+    if (!pf || !pf.valid) continue
+    const cal = calibrations[lane]
+    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
+    // Compact glowing filled dots: clearly visible without blocking bugs, balls, or lasers
+    const dotR = Math.max(7, Math.min(rect.h * 0.016, cal.H * 0.024 * rect.scale))
+    ctx.save()
+    for (const name of joints) {
+      const pt = pf.display[name]
+      if (!pt.ok) continue
+      const sp = toScreen(rect, pt)
+      const isFlash = Boolean(flashHit && flashHit.lane === lane && flashHit.joint === name)
+      const r = isFlash ? dotR * 1.45 : dotR
+
+      // Outer glowing filled dot
+      ctx.shadowColor = isFlash ? GOLD : color
+      ctx.shadowBlur = isFlash ? 16 : 10
+      ctx.fillStyle = isFlash ? GOLD : color
+      ctx.globalAlpha = isFlash ? 1 : 0.92
+      ctx.beginPath()
+      ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2)
+      ctx.fill()
+
+      // Crisp dark rim + bright white core so it pops over any background
+      ctx.shadowBlur = 0
+      ctx.strokeStyle = 'rgba(8, 13, 24, 0.75)'
+      ctx.lineWidth = Math.max(1.5, r * 0.2)
+      ctx.stroke()
+
+      ctx.fillStyle = '#ffffff'
+      ctx.globalAlpha = 0.95
+      ctx.beginPath()
+      ctx.arc(sp.x, sp.y, r * 0.42, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    ctx.restore()
+  }
+}
+
 export function drawGameOverlay(
   rc: RenderContext,
   rect: ContentRect,
@@ -815,12 +959,24 @@ export function drawGameOverlay(
   calibrations: Record<Lane, Calibration>,
 ) {
   const { ctx, frame, isTestMode } = rc
+  activeSoloHud = rc.soloHud
+  try {
   // In test mode always draw live skeletons so the tester sees exact joint positions;
   // in live camera mode the real person is visible so we only draw game-specific overlays.
   if (isTestMode) {
     drawLiveSkeleton(ctx, rect, frame, 'P1', P1_COLOR, 0.55)
-    drawLiveSkeleton(ctx, rect, frame, 'P2', P2_COLOR, 0.55)
+    if (!rc.soloHud?.pureSolo) drawLiveSkeleton(ctx, rect, frame, 'P2', P2_COLOR, 0.55)
   }
+
+  // Uniform tracked-joint circles around every valid active point for this game
+  const lowImpact = Boolean((state as { config?: { lowImpact?: boolean } })?.config?.lowImpact)
+  const volleyHit =
+    gameId === 'puppet-volley' &&
+    (state as VolleyState).lastHit &&
+    (state as VolleyState).timeMs - (state as VolleyState).lastHit!.atMs < 240
+      ? (state as VolleyState).lastHit
+      : null
+  drawTrackedJointCircles(ctx, rect, frame, gameId, calibrations, lowImpact, volleyHit)
 
   switch (gameId) {
     case 'pose-wall':
@@ -862,6 +1018,9 @@ export function drawGameOverlay(
   }
 
   rc.particles.updateAndDraw(ctx, rc.dtS)
+  } finally {
+    activeSoloHud = undefined
+  }
 }
 
 function drawPoseWall(ctx: CanvasRenderingContext2D, rect: ContentRect, st: PoseWallState, cals: Record<Lane, Calibration>) {
@@ -873,7 +1032,7 @@ function drawPoseWall(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Pose
 
   drawCentreDivider(ctx, rect)
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const color = lane === 'P1' ? P1_COLOR : P2_COLOR
     const cal = cals[lane]
     const target = targetForLane(st, lane)
@@ -987,11 +1146,11 @@ function drawLaserDodge(ctx: CanvasRenderingContext2D, rect: ContentRect, st: La
   const mm = Math.floor(remS / 60)
   const ss = String(remS % 60).padStart(2, '0')
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const ls = st.lanes[lane]
     const cal = cals[lane]
-    const lx0 = lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
-    const lx1 = lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
+    const lx0 = activeSoloHud?.pureSolo ? rect.x + 8 : lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
+    const lx1 = activeSoloHud?.pureSolo ? rect.x + rect.w - 8 : lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
 
     if (ls.activeCue) {
       const cue = ls.activeCue
@@ -1003,31 +1162,52 @@ function drawLaserDodge(ctx: CanvasRenderingContext2D, rect: ContentRect, st: La
         if (isActive) {
           ctx.strokeStyle = RED
           ctx.shadowColor = RED
-          ctx.shadowBlur = 18
-          ctx.lineWidth = Math.max(8, 12 * rect.scale)
+          ctx.shadowBlur = 22
+          ctx.lineWidth = Math.max(12, rect.h * 0.022)
           ctx.beginPath()
           ctx.moveTo(lx0, p.y)
           ctx.lineTo(lx1, p.y)
           ctx.stroke()
           ctx.strokeStyle = '#ffffff'
-          ctx.lineWidth = 3
+          ctx.lineWidth = Math.max(4, rect.h * 0.007)
           ctx.beginPath()
           ctx.moveTo(lx0, p.y)
           ctx.lineTo(lx1, p.y)
           ctx.stroke()
         } else {
-          ctx.strokeStyle = RED
-          ctx.setLineDash([14, 10])
-          ctx.lineWidth = 5
+          // Bold pulsing heads-up warning corridor + thick dashed line + high-contrast pill
+          const pulse = 0.55 + 0.45 * Math.sin(st.timeMs * 0.018)
+          const bandH = Math.max(28, rect.h * 0.055)
+          ctx.fillStyle = `rgba(255, 51, 85, ${(0.22 + 0.16 * pulse).toFixed(2)})`
+          ctx.fillRect(lx0, p.y - bandH / 2, lx1 - lx0, bandH)
+
+          ctx.strokeStyle = GOLD
+          ctx.shadowColor = RED
+          ctx.shadowBlur = 16
+          ctx.setLineDash([Math.max(18, rect.w * 0.018), Math.max(10, rect.w * 0.01)])
+          ctx.lineWidth = Math.max(8, rect.h * 0.013)
           ctx.beginPath()
           ctx.moveTo(lx0, p.y)
           ctx.lineTo(lx1, p.y)
           ctx.stroke()
           ctx.setLineDash([])
-          ctx.fillStyle = 'rgba(255, 51, 85, 0.88)'
-          ctx.font = '900 18px system-ui, sans-serif'
-          ctx.textAlign = 'center'
-          ctx.fillText(cue.kind === 'duck' ? '▼ DUCK' : '▲ JUMP', (lx0 + lx1) / 2, p.y - 14)
+
+          // Bright end-point warning arrows
+          ctx.fillStyle = GOLD
+          ctx.beginPath()
+          ctx.arc(lx0 + 12, p.y, Math.max(10, rect.h * 0.016), 0, Math.PI * 2)
+          ctx.arc(lx1 - 12, p.y, Math.max(10, rect.h * 0.016), 0, Math.PI * 2)
+          ctx.fill()
+
+          const pillY = cue.kind === 'duck' ? p.y - bandH * 1.15 : p.y - bandH * 1.15
+          drawCuePill(
+            ctx,
+            rect,
+            (lx0 + lx1) / 2,
+            pillY,
+            cue.kind === 'duck' ? '▼ DUCK!' : '▲ JUMP!',
+            cue.kind === 'duck' ? GOLD : RED,
+          )
         }
       } else {
         // Vertical step strip
@@ -1035,15 +1215,24 @@ function drawLaserDodge(ctx: CanvasRenderingContext2D, rect: ContentRect, st: La
         const pB = toScreen(rect, fromLocal(cal, cue.strip[1], 0.5))
         const sx = Math.max(lx0, Math.min(pA.x, pB.x))
         const sw = Math.min(lx1, Math.max(pA.x, pB.x)) - sx
-        ctx.fillStyle = isActive ? 'rgba(255, 51, 85, 0.55)' : 'rgba(255, 51, 85, 0.2)'
-        ctx.fillRect(sx, rect.y + rect.h * 0.13, Math.max(12, sw), rect.h * 0.82)
-        ctx.strokeStyle = RED
-        ctx.lineWidth = isActive ? 4 : 2
-        ctx.strokeRect(sx, rect.y + rect.h * 0.13, Math.max(12, sw), rect.h * 0.82)
-        ctx.fillStyle = '#ffffff'
-        ctx.font = '900 18px system-ui, sans-serif'
-        ctx.textAlign = 'center'
-        ctx.fillText(cue.safeSide === 'left' ? '◀ STEP LEFT' : 'STEP RIGHT ▶', (lx0 + lx1) / 2, rect.y + rect.h * 0.22)
+        const pulse = 0.55 + 0.45 * Math.sin(st.timeMs * 0.018)
+        ctx.fillStyle = isActive
+          ? 'rgba(255, 51, 85, 0.62)'
+          : `rgba(255, 51, 85, ${(0.24 + 0.16 * pulse).toFixed(2)})`
+        ctx.fillRect(sx, rect.y + rect.h * 0.13, Math.max(16, sw), rect.h * 0.82)
+        ctx.strokeStyle = isActive ? '#ffffff' : GOLD
+        ctx.shadowColor = RED
+        ctx.shadowBlur = 14
+        ctx.lineWidth = Math.max(4, rect.h * 0.008)
+        ctx.strokeRect(sx, rect.y + rect.h * 0.13, Math.max(16, sw), rect.h * 0.82)
+        drawCuePill(
+          ctx,
+          rect,
+          (lx0 + lx1) / 2,
+          rect.y + rect.h * 0.24,
+          cue.safeSide === 'left' ? '◀ STEP LEFT!' : 'STEP RIGHT ▶',
+          GOLD,
+        )
       }
       ctx.restore()
     }
@@ -1085,7 +1274,7 @@ function drawRhythmStrike(ctx: CanvasRenderingContext2D, rect: ContentRect, st: 
   drawCentreDivider(ctx, rect)
   const leadMs = RHYTHM_TUNING.spawnAheadBeats * st.beatMs
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const color = lane === 'P1' ? P1_COLOR : P2_COLOR
     const cal = cals[lane]
     const ls = st.lanes[lane]
@@ -1099,25 +1288,35 @@ function drawRhythmStrike(ctx: CanvasRenderingContext2D, rect: ContentRect, st: 
       const ringR = baseR * (2.2 - 1.2 * t)
 
       ctx.save()
+      ctx.fillStyle = 'rgba(8, 13, 24, 0.65)'
       ctx.strokeStyle = color
-      ctx.lineWidth = 4
+      ctx.shadowColor = color
+      ctx.shadowBlur = 12
+      ctx.lineWidth = Math.max(5, rect.h * 0.008)
       ctx.beginPath()
       ctx.arc(pos.x, pos.y, baseR, 0, Math.PI * 2)
+      ctx.fill()
       ctx.stroke()
 
-      ctx.strokeStyle = '#ffffff'
-      ctx.globalAlpha = 0.85
-      ctx.lineWidth = 3
+      ctx.strokeStyle = GOLD
+      ctx.shadowColor = GOLD
+      ctx.shadowBlur = 10
+      ctx.globalAlpha = 0.95
+      ctx.lineWidth = Math.max(4, rect.h * 0.007)
       ctx.beginPath()
       ctx.arc(pos.x, pos.y, Math.max(baseR * 0.85, ringR), 0, Math.PI * 2)
       ctx.stroke()
 
+      ctx.shadowBlur = 0
       ctx.fillStyle = '#ffffff'
-      ctx.font = '800 18px system-ui, sans-serif'
+      ctx.font = `900 ${Math.max(22, Math.round(rect.h * 0.04))}px system-ui, sans-serif`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       const glyph = cue.kind === 'punch' ? '✊' : cue.kind === 'kick' ? '👟' : cue.kind === 'clap' ? '👏' : '▼'
       ctx.fillText(glyph, pos.x, pos.y)
+      if (cue.kind === 'duck') {
+        drawCuePill(ctx, rect, pos.x, pos.y - baseR - Math.max(26, rect.h * 0.045), '▼ DUCK!', GOLD)
+      }
       ctx.restore()
     }
 
@@ -1347,83 +1546,60 @@ function drawPuppetVolley(ctx: CanvasRenderingContext2D, rect: ContentRect, st: 
   ctx.stroke()
   ctx.restore()
 
-  // Contact rings on tracked joints
-  const joints: { name: JointName; kind: 'head' | 'wrist' | 'knee' | 'ankle' }[] = st.config.lowImpact
-    ? [
-        { name: 'lWrist', kind: 'wrist' },
-        { name: 'rWrist', kind: 'wrist' },
-      ]
-    : [
-        { name: 'nose', kind: 'head' },
-        { name: 'lWrist', kind: 'wrist' },
-        { name: 'rWrist', kind: 'wrist' },
-        { name: 'lKnee', kind: 'knee' },
-        { name: 'rKnee', kind: 'knee' },
-        { name: 'lAnkle', kind: 'ankle' },
-        { name: 'rAnkle', kind: 'ankle' },
-      ]
+  // (Tracked joint circles are drawn uniformly by drawTrackedJointCircles in drawGameOverlay)
+  void frame
 
-  for (const lane of LANES) {
-    const pf = frame?.players[lane]
-    if (!pf || !pf.valid) continue
-    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
-    ctx.save()
-    ctx.strokeStyle = color
-    ctx.lineWidth = 3
-    for (const j of joints) {
-      const pt = pf.display[j.name]
-      if (!pt.ok) continue
-      const sp = toScreen(rect, pt)
-      const r = contactRadius(j.kind, st.config) * ct.pxPerUnit * rect.scale
-      const flash = st.lastHit && st.lastHit.lane === lane && st.lastHit.joint === j.name && st.timeMs - st.lastHit.atMs < 240
-      ctx.lineWidth = flash ? 6 : 2.5
-      ctx.globalAlpha = flash ? 1 : 0.7
-      ctx.beginPath()
-      ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2)
-      ctx.stroke()
-    }
-    ctx.restore()
-  }
-
-  // Dotted physics forecast
-  if (st.phase === 'rally') {
-    const pts = forecastBall(st.ball, st.gravity)
-    ctx.save()
-    ctx.strokeStyle = LIME
-    ctx.lineWidth = 3
-    ctx.setLineDash([8, 8])
-    ctx.beginPath()
-    pts.forEach((p, idx) => {
-      const sp = toScreen(rect, courtToDisplay(ct, p))
-      if (idx === 0) ctx.moveTo(sp.x, sp.y)
-      else ctx.lineTo(sp.x, sp.y)
-    })
-    ctx.stroke()
-    ctx.setLineDash([])
-    ctx.restore()
-  }
-
-  // Lime volleyball
-  const bp = toScreen(rect, courtToDisplay(ct, { x: st.ball.x, y: st.ball.y }))
+  // Draw all active volleyballs + their dotted physics forecasts
+  const balls = st.balls?.length ? st.balls : [st.ball]
+  const ballColors = [LIME, '#38bdf8', GOLD, '#f472b6']
   const br = VOLLEY_TUNING.ballRadius * ct.pxPerUnit * rect.scale
-  ctx.save()
-  ctx.fillStyle = LIME
-  ctx.strokeStyle = '#ecfccb'
-  ctx.shadowColor = LIME
-  ctx.shadowBlur = 16
-  ctx.lineWidth = 3
-  ctx.beginPath()
-  ctx.arc(bp.x, bp.y, br, 0, Math.PI * 2)
-  ctx.fill()
-  ctx.stroke()
-  ctx.restore()
+  balls.forEach((b, idx) => {
+    const bColor = ballColors[idx % ballColors.length]
+    if (st.phase === 'rally') {
+      const pts = forecastBall(b, st.gravity)
+      ctx.save()
+      ctx.strokeStyle = bColor
+      ctx.lineWidth = 3
+      ctx.setLineDash([8, 8])
+      ctx.beginPath()
+      pts.forEach((p, pIdx) => {
+        const sp = toScreen(rect, courtToDisplay(ct, p))
+        if (pIdx === 0) ctx.moveTo(sp.x, sp.y)
+        else ctx.lineTo(sp.x, sp.y)
+      })
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.restore()
+    }
+    const bp = toScreen(rect, courtToDisplay(ct, { x: b.x, y: b.y }))
+    ctx.save()
+    ctx.fillStyle = bColor
+    ctx.strokeStyle = '#ffffff'
+    ctx.shadowColor = bColor
+    ctx.shadowBlur = 16
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    ctx.arc(bp.x, bp.y, br, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+    ctx.restore()
+  })
 
+  if (st.lastExtraBallAtMs > 0 && st.timeMs - st.lastExtraBallAtMs < 1400) {
+    drawCuePill(ctx, rect, rect.x + rect.w / 2, rect.y + rect.h * 0.24, `⚡ +1 BALL! (${balls.length} IN PLAY)`, GOLD)
+  }
+
+  const durMs = st.config.timeLimitMs ?? VOLLEY_TUNING.durationMs
+  const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
+  const timeStr = `${Math.floor(remS / 60)}:${String(remS % 60).padStart(2, '0')}`
   const sub =
     st.phase === 'feed-warn'
-      ? `SERVE TO ${st.receiver}`
+      ? `SERVE TO ${st.receiver} · ${timeStr}`
       : st.phase === 'point-freeze' && st.lastScorer
-        ? `POINT ${st.lastScorer}!`
-        : `FIRST TO ${VOLLEY_TUNING.winScore}`
+        ? `POINT ${st.lastScorer}! · ${timeStr}`
+        : balls.length > 1
+          ? `${balls.length} BALLS IN PLAY · ${timeStr}`
+          : `FIRST TO ${VOLLEY_TUNING.winScore} · ${timeStr}`
   drawTopHud(
     ctx,
     rect,
@@ -1622,7 +1798,7 @@ function drawLavaCircle(ctx: CanvasRenderingContext2D, rect: ContentRect, st: La
   const erupting = st.phase === 'erupt' || st.phase === 'feedback'
   const showCircle = st.phase !== 'wait'
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const ls = st.lanes[lane]
     const cal = cals[lane]
     const centre = toScreen(rect, fromLocal(cal, ls.circleU, 0))
@@ -1643,28 +1819,23 @@ function drawLavaCircle(ctx: CanvasRenderingContext2D, rect: ContentRect, st: La
       ctx.fillStyle = grad
       ctx.strokeStyle = erupting ? '#ff3322' : GOLD
       ctx.shadowColor = erupting ? '#ff4411' : GOLD
-      ctx.shadowBlur = erupting ? 22 : 10
-      ctx.lineWidth = erupting ? 6 : 3
+      ctx.shadowBlur = erupting ? 26 : 16
+      ctx.lineWidth = Math.max(erupting ? 8 : 5, rect.h * (erupting ? 0.013 : 0.009))
       ctx.beginPath()
       ctx.ellipse(centre.x, centre.y, rx, ry, 0, 0, Math.PI * 2)
       ctx.fill()
       ctx.stroke()
 
-      // Clear label above the circle
-      ctx.shadowBlur = 0
-      const lx = rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
-      ctx.font = 'italic 900 24px "Arial Black", Impact, sans-serif'
-      ctx.textAlign = 'center'
+      // High-contrast callout pill above the circle
+      const lx = activeSoloHud?.pureSolo ? rect.x + rect.w * 0.5 : rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
+      const ly = rect.y + rect.h * 0.25
       if (ls.escapedAtMs !== null) {
         const wonRound = st.roundWinner === lane || st.roundWinner === 'both'
-        ctx.fillStyle = wonRound ? '#34d399' : '#e2e8f0'
-        ctx.fillText(wonRound ? '+1 FIRST OUT!' : 'SAFE!', lx, rect.y + rect.h * 0.24)
+        drawCuePill(ctx, rect, lx, ly, wonRound ? '+1 FIRST OUT!' : 'SAFE!', wonRound ? '#34d399' : '#94a3b8')
       } else if (ls.scorched) {
-        ctx.fillStyle = RED
-        ctx.fillText('SCORCHED!', lx, rect.y + rect.h * 0.24)
+        drawCuePill(ctx, rect, lx, ly, 'SCORCHED!', RED)
       } else {
-        ctx.fillStyle = erupting ? '#ff5533' : GOLD
-        ctx.fillText(erupting ? '🔥 JUMP OUTSIDE!' : '⚠ LAVA FORMING!', lx, rect.y + rect.h * 0.24)
+        drawCuePill(ctx, rect, lx, ly, erupting ? '🔥 JUMP OUTSIDE!' : '⚠ LAVA FORMING!', erupting ? RED : GOLD)
       }
       ctx.restore()
     }
@@ -1700,11 +1871,11 @@ function drawPunchLines(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Pu
   const mm = Math.floor(remS / 60)
   const ss = String(remS % 60).padStart(2, '0')
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const ls = st.lanes[lane]
     const cal = cals[lane]
-    const laneLeftX = lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
-    const laneRightX = lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
+    const laneLeftX = activeSoloHud?.pureSolo ? rect.x + 8 : lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
+    const laneRightX = activeSoloHud?.pureSolo ? rect.x + rect.w - 8 : lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
     const laneMidX = (laneLeftX + laneRightX) / 2
 
     if (ls.active) {
@@ -1721,21 +1892,37 @@ function drawPunchLines(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Pu
 
       ctx.save()
       if (line.stretch === 0) {
-        ctx.strokeStyle = RED
-        ctx.setLineDash([12, 8])
-        ctx.lineWidth = 4
+        // Bold pulsing heads-up punch corridor + thick dashed line + glowing fist entry + pill
+        const pulse = 0.55 + 0.45 * Math.sin(st.timeMs * 0.02)
+        const bandH = Math.max(30, rect.h * 0.058)
+        const bx = Math.min(startX, endTargetX)
+        const bw = Math.abs(endTargetX - startX)
+        ctx.fillStyle = `rgba(255, 51, 85, ${(0.24 + 0.16 * pulse).toFixed(2)})`
+        ctx.fillRect(bx, y - bandH / 2, bw, bandH)
+
+        ctx.strokeStyle = GOLD
+        ctx.shadowColor = RED
+        ctx.shadowBlur = 16
+        ctx.setLineDash([Math.max(18, rect.w * 0.018), Math.max(10, rect.w * 0.01)])
+        ctx.lineWidth = Math.max(8, rect.h * 0.012)
         ctx.beginPath()
         ctx.moveTo(startX, y)
         ctx.lineTo(endTargetX, y)
         ctx.stroke()
         ctx.setLineDash([])
+
+        const fistR = Math.max(18, rect.h * 0.03)
         ctx.fillStyle = GOLD
         ctx.beginPath()
-        ctx.arc(startX + (line.side === 'left' ? 14 : -14), y, 14, 0, Math.PI * 2)
+        ctx.arc(startX + (line.side === 'left' ? fistR : -fistR), y, fistR, 0, Math.PI * 2)
         ctx.fill()
-        ctx.fillStyle = '#ffffff'
-        ctx.font = '900 18px system-ui, sans-serif'
+        ctx.shadowBlur = 0
+        ctx.fillStyle = '#080d18'
+        ctx.font = `900 ${Math.round(fistR * 1.1)}px system-ui, sans-serif`
         ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText('✊', startX + (line.side === 'left' ? fistR : -fistR), y)
+
         const lbl =
           line.kind === 'crouch'
             ? '▼ CROUCH!'
@@ -1744,7 +1931,7 @@ function drawPunchLines(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Pu
               : line.side === 'left'
                 ? '▶ DODGE RIGHT!'
                 : '◀ DODGE LEFT!'
-        ctx.fillText(lbl, (startX + endTargetX) / 2, y - 16)
+        drawCuePill(ctx, rect, (startX + endTargetX) / 2, y - bandH * 1.1, lbl, GOLD)
       } else {
         // Active stretching punch beam + glowing fist tip reaching to the middle
         ctx.strokeStyle = RED
@@ -1790,7 +1977,7 @@ function drawBugSmash(ctx: CanvasRenderingContext2D, rect: ContentRect, st: BugS
   const durMs = st.config.timeLimitMs ?? BUG_TUNING.durationMs
   const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const ls = st.lanes[lane]
     const cal = cals[lane]
     for (const c of ls.critters) {
@@ -1798,21 +1985,25 @@ function drawBugSmash(ctx: CanvasRenderingContext2D, rect: ContentRect, st: BugS
       const r = BUG_TUNING.hitRadiusH * cal.H * rect.scale * 0.72
       ctx.save()
       if (c.kind === 'butterfly') {
-        // Magenta butterfly with red ✕ warning ring
+        // Pulsing red hazard trap ring + magenta butterfly so traps stand out clearly
+        const pulse = 0.75 + 0.25 * Math.sin(st.timeMs * 0.015)
         ctx.strokeStyle = RED
-        ctx.setLineDash([6, 4])
-        ctx.lineWidth = 3
+        ctx.shadowColor = RED
+        ctx.shadowBlur = 14
+        ctx.setLineDash([8, 5])
+        ctx.lineWidth = Math.max(4, Math.round(rect.h * 0.006))
         ctx.beginPath()
-        ctx.arc(p.x, p.y, r * 1.15, 0, Math.PI * 2)
+        ctx.arc(p.x, p.y, r * (1.15 + 0.08 * pulse), 0, Math.PI * 2)
         ctx.stroke()
         ctx.setLineDash([])
+        ctx.shadowBlur = 0
         ctx.fillStyle = '#f472b6'
         ctx.beginPath()
         ctx.ellipse(p.x - r * 0.45, p.y, r * 0.55, r * 0.7, -0.3, 0, Math.PI * 2)
         ctx.ellipse(p.x + r * 0.45, p.y, r * 0.55, r * 0.7, 0.3, 0, Math.PI * 2)
         ctx.fill()
         ctx.fillStyle = '#ffffff'
-        ctx.font = '900 18px system-ui, sans-serif'
+        ctx.font = `900 ${Math.max(20, Math.round(r * 0.9))}px system-ui, sans-serif`
         ctx.textAlign = 'center'
         ctx.textBaseline = 'middle'
         ctx.fillText('🦋', p.x, p.y)
@@ -1847,7 +2038,25 @@ function drawBugSmash(ctx: CanvasRenderingContext2D, rect: ContentRect, st: BugS
     }
   }
 
-  drawTopHud(ctx, rect, GAMES['bug-smash'].title, `${st.lanes.P1.score}`, `${st.lanes.P2.score}`, `0:${String(remS).padStart(2, '0')}`)
+  if (st.wave > 0 && st.timeMs - st.waveStartMs < 1500) {
+    drawCuePill(
+      ctx,
+      rect,
+      rect.x + rect.w / 2,
+      rect.y + rect.h * 0.24,
+      `🐛 WAVE ${st.wave} SWARM! AVOID 🦋 TRAPS!`,
+      GOLD,
+    )
+  }
+
+  drawTopHud(
+    ctx,
+    rect,
+    GAMES['bug-smash'].title,
+    `${st.lanes.P1.score}`,
+    `${st.lanes.P2.score}`,
+    `${st.wave > 0 ? `WAVE ${st.wave} · ` : ''}0:${String(remS).padStart(2, '0')}`,
+  )
 }
 
 function drawSkyJuggle(ctx: CanvasRenderingContext2D, rect: ContentRect, st: JuggleState, cals: Record<Lane, Calibration>) {
@@ -1855,7 +2064,7 @@ function drawSkyJuggle(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Jug
   const durMs = st.config.timeLimitMs ?? JUGGLE_TUNING.durationMs
   const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
 
-  for (const lane of LANES) {
+  for (const lane of activeLanes()) {
     const ls = st.lanes[lane]
     const cal = cals[lane]
     for (const b of ls.balls) {
@@ -1992,9 +2201,9 @@ function drawPoseMemory(ctx: CanvasRenderingContext2D, rect: ContentRect, st: Me
     const slotW = Math.max(38, Math.round(rect.w * 0.036))
     const slotGap = Math.max(6, Math.round(slotW * 0.18))
     const totalW = 6 * slotW + 5 * slotGap
-    for (const lane of LANES) {
+    for (const lane of activeLanes()) {
       const ls = st.lanes[lane]
-      const lx = rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
+      const lx = activeSoloHud?.pureSolo ? rect.x + rect.w * 0.5 : rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
       const by = rect.y + rect.h * 0.85
       ctx.save()
       for (let i = 0; i < 6; i++) {
@@ -2037,17 +2246,29 @@ function drawJumpTug(ctx: CanvasRenderingContext2D, rect: ContentRect, st: TugSt
   const durMs = st.config.timeLimitMs ?? TUG_TUNING.durationMs
   const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
 
-  // Horizontal Tug Rope across the upper arena with a moving glowing flag!
-  const ropeY = rect.y + Math.max(88, rect.h * 0.175)
+  // Tug-of-War Rope Meter tucked cleanly below the top HUD (visual score meter, NOT a touch target!)
+  const hudH = Math.max(54, rect.h * 0.11)
+  const ropeY = rect.y + hudH + Math.max(46, rect.h * 0.095)
   const x0 = rect.x + rect.w * 0.08
   const x1 = rect.x + rect.w * 0.92
+  const trackH = Math.max(18, Math.round(rect.h * 0.032))
   const frac = (st.flag + 100) / 200
   const flagX = x0 + (x1 - x0) * frac
+  const midX = (x0 + x1) / 2
 
   ctx.save()
+  // Dark scoreboard track backing so it clearly reads as a tug-of-war meter
+  ctx.fillStyle = 'rgba(8, 13, 24, 0.85)'
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.4)'
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.roundRect(x0 - 10, ropeY - trackH / 2, x1 - x0 + 20, trackH, trackH / 2)
+  ctx.fill()
+  ctx.stroke()
+
   // P1 & P2 rope halves
   ctx.strokeStyle = P1_COLOR
-  ctx.lineWidth = 8
+  ctx.lineWidth = Math.max(8, Math.round(trackH * 0.45))
   ctx.lineCap = 'round'
   ctx.beginPath()
   ctx.moveTo(x0, ropeY)
@@ -2061,36 +2282,51 @@ function drawJumpTug(ctx: CanvasRenderingContext2D, rect: ContentRect, st: TugSt
   ctx.stroke()
 
   // Centre marker tick
-  const midX = (x0 + x1) / 2
-  ctx.strokeStyle = 'rgba(255,255,255,0.65)'
+  ctx.strokeStyle = 'rgba(255,255,255,0.85)'
   ctx.lineWidth = 3
   ctx.beginPath()
-  ctx.moveTo(midX, ropeY - 16)
-  ctx.lineTo(midX, ropeY + 16)
+  ctx.moveTo(midX, ropeY - trackH * 0.85)
+  ctx.lineTo(midX, ropeY + trackH * 0.85)
   ctx.stroke()
 
   // Moving golden flag pennant
+  const flagR = Math.max(16, Math.round(trackH * 0.95))
   ctx.fillStyle = GOLD
   ctx.shadowColor = GOLD
-  ctx.shadowBlur = 16
+  ctx.shadowBlur = 18
   ctx.beginPath()
-  ctx.moveTo(flagX, ropeY - 18)
-  ctx.lineTo(flagX + 26, ropeY)
-  ctx.lineTo(flagX, ropeY + 18)
-  ctx.lineTo(flagX - 10, ropeY)
+  ctx.moveTo(flagX, ropeY - flagR)
+  ctx.lineTo(flagX + flagR * 1.4, ropeY)
+  ctx.lineTo(flagX, ropeY + flagR)
+  ctx.lineTo(flagX - flagR * 0.55, ropeY)
   ctx.closePath()
   ctx.fill()
-
-  ctx.shadowBlur = 0
-  ctx.fillStyle = '#ffffff'
-  ctx.font = 'italic 900 18px "Arial Black", sans-serif'
-  ctx.textAlign = 'center'
-  ctx.fillText(
-    st.flag > 5 ? 'P1 PUSHING INTO P2 FIELD ▶' : st.flag < -5 ? '◀ P2 PUSHING INTO P1 FIELD' : 'JUMP FAST TO PUSH THE FLAG!',
-    midX,
-    ropeY + 34,
-  )
   ctx.restore()
+
+  // High-contrast callout pill clarifying "jump in place" (not touching the bar!)
+  const bannerText =
+    st.flag > 5
+      ? 'P1 PUSHING INTO P2 FIELD ▶'
+      : st.flag < -5
+        ? '◀ P2 PUSHING INTO P1 FIELD'
+        : st.config.lowImpact
+          ? 'PUMP ARMS TO PUSH THE FLAG!'
+          : 'JUMP IN PLACE TO PUSH THE FLAG!'
+  drawCuePill(ctx, rect, midX, ropeY + Math.max(40, rect.h * 0.068), bannerText, GOLD)
+
+  // Per-player jump pulse badge near floor so players feel every hop register
+  for (const lane of LANES) {
+    const ls = st.lanes[lane]
+    const lx = rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
+    const justJumped = st.timeMs - ls.lastJumpMs < 320
+    const accent = lane === 'P1' ? P1_COLOR : P2_COLOR
+    const label = justJumped
+      ? `▲ JUMP! (${ls.jumps})`
+      : st.config.lowImpact
+        ? '▲ PUMP ARMS'
+        : '▲ JUMP IN PLACE'
+    drawCuePill(ctx, rect, lx, rect.y + rect.h * 0.88, label, justJumped ? GOLD : accent)
+  }
 
   drawTopHud(
     ctx,

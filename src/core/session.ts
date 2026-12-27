@@ -4,6 +4,7 @@ import { makeRng, newSeed, shuffle } from './rng'
 
 export type PlayMode = 'quick' | 'circuit'
 export type PlayerCount = 1 | 2
+export type SoloMode = 'pure' | 'cpu'
 export type RhythmMode = 'versus' | 'coop'
 
 export type CircuitEntry = {

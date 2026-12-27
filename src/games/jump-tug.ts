@@ -1,14 +1,14 @@
 import type { Calibration } from '../core/calibration'
-import { toLocal } from '../core/calibration'
 import { clamp, mid } from '../core/geometry'
 import type { Difficulty, FrameInput, Game, GameInput, Lane, PlayerFrame, Result } from '../core/types'
 import { LANES } from '../core/types'
 
 export const TUG_TUNING = {
   durationMs: 30_000,
-  jumpLiftV: 0.065,
-  jumpLandV: 0.035,
-  hipLiftH: 0.065,
+  /** Proportional jump lift (fraction of each player's own calibrated height H — fair for short & tall players). */
+  jumpLiftV: 0.06,
+  jumpLandV: 0.03,
+  hipLiftH: 0.06,
   debounceMs: 160,
   basePull: { easy: 10, standard: 9, expert: 8 } as Record<Difficulty, number>,
   hypeWindowMs: 650,
@@ -33,6 +33,9 @@ export type TugLaneState = {
   hypeStreak: number
   /** Low Impact alternating arm-pump tracker. */
   armsHigh: boolean
+  /** Adaptive standing hip/ankle baseline so stepping closer/farther or player height never gives an advantage. */
+  baseHipY: number | null
+  baseAnkleY: number | null
 }
 
 export type TugState = {
@@ -50,37 +53,47 @@ const freshLane = (): TugLaneState => ({
   lastJumpMs: -Infinity,
   hypeStreak: 0,
   armsHigh: false,
+  baseHipY: null,
+  baseAnkleY: null,
 })
 
-function isJumpUp(pf: PlayerFrame, cal: Calibration, lowImpact: boolean): boolean {
+function isJumpUp(pf: PlayerFrame, cal: Calibration, lowImpact: boolean, ls?: TugLaneState): boolean {
   const j = pf.j
   if (lowImpact) {
     if (!j.lShoulder.ok || !j.rShoulder.ok || !j.lWrist.ok || !j.rWrist.ok) return false
     const shY = (j.lShoulder.y + j.rShoulder.y) / 2
     return j.lWrist.y < shY - 0.05 * cal.H || j.rWrist.y < shY - 0.05 * cal.H
   }
+  const refAnkleY = ls?.baseAnkleY ?? cal.F
   if (j.lAnkle.ok && j.rAnkle.ok) {
-    if (toLocal(cal, j.lAnkle).v >= TUG_TUNING.jumpLiftV && toLocal(cal, j.rAnkle).v >= TUG_TUNING.jumpLiftV) return true
+    const lLift = (refAnkleY - j.lAnkle.y) / cal.H
+    const rLift = (refAnkleY - j.rAnkle.y) / cal.H
+    if (lLift >= TUG_TUNING.jumpLiftV && rLift >= TUG_TUNING.jumpLiftV) return true
   }
+  const refHipY = ls?.baseHipY ?? cal.neutralHipY
   if (j.lHip.ok && j.rHip.ok) {
-    const hipLift = (cal.neutralHipY - mid(j.lHip, j.rHip).y) / cal.H
+    const hipLift = (refHipY - mid(j.lHip, j.rHip).y) / cal.H
     if (hipLift >= TUG_TUNING.hipLiftH) return true
   }
   return false
 }
 
-function isLanded(pf: PlayerFrame, cal: Calibration, lowImpact: boolean): boolean {
+function isLanded(pf: PlayerFrame, cal: Calibration, lowImpact: boolean, ls?: TugLaneState): boolean {
   const j = pf.j
   if (lowImpact) {
     if (!j.lShoulder.ok || !j.rShoulder.ok || !j.lWrist.ok || !j.rWrist.ok) return false
     const shY = (j.lShoulder.y + j.rShoulder.y) / 2
     return j.lWrist.y > shY && j.rWrist.y > shY
   }
+  const refAnkleY = ls?.baseAnkleY ?? cal.F
   if (j.lAnkle.ok && j.rAnkle.ok) {
-    if (toLocal(cal, j.lAnkle).v <= TUG_TUNING.jumpLandV && toLocal(cal, j.rAnkle).v <= TUG_TUNING.jumpLandV) return true
+    const lLift = (refAnkleY - j.lAnkle.y) / cal.H
+    const rLift = (refAnkleY - j.rAnkle.y) / cal.H
+    if (lLift <= TUG_TUNING.jumpLandV && rLift <= TUG_TUNING.jumpLandV) return true
   }
+  const refHipY = ls?.baseHipY ?? cal.neutralHipY
   if (j.lHip.ok && j.rHip.ok) {
-    const hipLift = (cal.neutralHipY - mid(j.lHip, j.rHip).y) / cal.H
+    const hipLift = (refHipY - mid(j.lHip, j.rHip).y) / cal.H
     if (hipLift <= 0.03) return true
   }
   return false
@@ -120,8 +133,20 @@ export const jumpTugGame: Game<TugState, GameInput, TugConfig, TugEvent> = {
       const cal = prev.config.calibrations[lane]
       if (!pf || !pf.valid) continue
 
-      const up = isJumpUp(pf, cal, prev.config.lowImpact)
-      const down = isLanded(pf, cal, prev.config.lowImpact)
+      const up = isJumpUp(pf, cal, prev.config.lowImpact, ls)
+      const down = isLanded(pf, cal, prev.config.lowImpact, ls)
+
+      // Gently adapt standing baseline when grounded so moving closer/farther never skews jump height
+      if (!ls.airborne && down && !up) {
+        if (pf.j.lHip.ok && pf.j.rHip.ok) {
+          const hy = mid(pf.j.lHip, pf.j.rHip).y
+          ls.baseHipY = ls.baseHipY === null ? hy : ls.baseHipY * 0.96 + hy * 0.04
+        }
+        if (pf.j.lAnkle.ok && pf.j.rAnkle.ok) {
+          const ay = (pf.j.lAnkle.y + pf.j.rAnkle.y) / 2
+          ls.baseAnkleY = ls.baseAnkleY === null ? ay : ls.baseAnkleY * 0.96 + ay * 0.04
+        }
+      }
 
       if (!ls.airborne && up && timeMs - ls.lastJumpMs >= TUG_TUNING.debounceMs) {
         ls.airborne = true

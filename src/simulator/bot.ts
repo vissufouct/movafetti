@@ -27,7 +27,7 @@ export type SimCommand = {
 
 /**
  * Smart per-game simulator bot that drives either P1 or P2 during a live match
- * so you can watch, stress-test, and refine every one of the 13 games hands-free
+ * so you can watch, stress-test, and refine every one of the 12 games hands-free
  * without standing in front of a camera.
  */
 export function computeSimCommand(
@@ -107,11 +107,25 @@ export function computeSimCommand(
 
     case 'puppet-volley': {
       const st = state as VolleyState
-      const onMySide = lane === 'P1' ? st.ball.x < 7.9 : st.ball.x > 8.1
-      if (st.phase === 'rally' && onMySide && st.ball.y < 5.6) {
-        const pt = courtToDisplay(st.court, { x: st.ball.x, y: st.ball.y })
-        const w: JointName = lane === 'P1' ? 'rWrist' : 'lWrist'
-        return { action: 'relaxed', override: { [w]: pt } }
+      const balls = st.balls?.length ? st.balls : [st.ball]
+      const incoming = balls
+        .filter((b) => (lane === 'P1' ? b.x < 7.9 : b.x > 8.1) && b.y < 5.9)
+        .sort((a, b) => a.y - b.y)[0]
+      if (st.phase === 'rally' && incoming) {
+        const pt = courtToDisplay(st.court, { x: incoming.x, y: incoming.y })
+        const onRight = pt.x >= cal.neutralHipX
+        // Choose natural body contact point based on ball height + rally variety:
+        // low -> ankle kick, mid-low -> knee lob, mid/high -> left or right wrist drive/drop
+        const mix = (st.currentRally + Math.floor(tSec * 2) + (lane === 'P1' ? 0 : 1)) % 3
+        let joint: JointName
+        if (incoming.y < 1.95 || (incoming.y < 2.6 && mix === 0)) {
+          joint = onRight ? 'rAnkle' : 'lAnkle'
+        } else if (incoming.y < 3.25 || (incoming.y < 4.0 && mix === 1)) {
+          joint = onRight ? 'rKnee' : 'lKnee'
+        } else {
+          joint = onRight ? 'rWrist' : 'lWrist'
+        }
+        return { action: 'relaxed', override: { [joint]: pt } }
       }
       return { action: 'relaxed' }
     }
@@ -121,13 +135,19 @@ export function computeSimCommand(
       const me = st.fighters[lane]
       const opp = st.fighters[lane === 'P1' ? 'P2' : 'P1']
       const gap = Math.abs(me.x - opp.x)
-      const cyc = (tSec + laneBias) % 3.2
+      // Varied non-repetitive fighting mix (steps, blocks, high/low punches, kicks, jumps)
+      const beat = Math.floor(tSec * 2.1 + laneBias * 3)
+      const pick = (beat * 7 + Math.floor(tSec * 0.7)) % 9
       if (gap > 2.8) return { action: me.x < opp.x ? 'step-right' : 'step-left' }
       if (opp.move === 'punch' || opp.move === 'kick' || opp.move === 'special') {
-        if (cyc < 1.4) return { action: 'sumo-brace' }
+        if (pick < 4) return { action: 'sumo-brace' }
+        if (pick === 4) return { action: 'jump' }
       }
-      if (cyc < 0.6) return { action: 'punch-high' }
-      if (cyc >= 1.4 && cyc < 2.0) return { action: 'kick' }
+      if (pick === 0 || pick === 5) return { action: 'punch-high' }
+      if (pick === 1 || pick === 6) return { action: 'kick' }
+      if (pick === 2) return { action: 'punch-low' }
+      if (pick === 3) return { action: me.x < opp.x ? 'step-left' : 'step-right' }
+      if (pick === 7) return { action: 'sumo-brace' }
       return { action: 'relaxed' }
     }
 
@@ -136,7 +156,10 @@ export function computeSimCommand(
       if (st.phase === 'warn' || st.phase === 'erupt') {
         const elapsed = st.timeMs - st.phaseStartMs + (st.phase === 'erupt' ? 850 : 0)
         const react = skill === 'good' ? (lane === 'P1' ? 360 : 480) : 780
-        if (elapsed >= react) return { action: lane === 'P1' ? 'step-left' : 'step-right' }
+        if (elapsed >= react) {
+          const v = (st.round + (lane === 'P1' ? 0 : 1)) % 3
+          return { action: v === 0 ? 'step-left' : v === 1 ? 'step-right' : 'jump' }
+        }
       }
       return { action: 'relaxed' }
     }
@@ -157,20 +180,38 @@ export function computeSimCommand(
       const bug = st.lanes[lane].critters.find((c) => c.alive && c.kind !== 'butterfly')
       if (bug) {
         const pt = fromLocal(cal, bug.u, bug.v)
-        const w: JointName = bug.u >= 0 ? 'rWrist' : 'lWrist'
-        return { action: 'relaxed', override: { [w]: pt } }
+        const joint: JointName =
+          bug.v < 0.35
+            ? bug.u >= 0
+              ? 'rAnkle'
+              : 'lAnkle'
+            : bug.u >= 0
+              ? 'rWrist'
+              : 'lWrist'
+        return { action: 'relaxed', override: { [joint]: pt } }
       }
       return { action: 'relaxed' }
     }
 
     case 'sky-juggle': {
       const st = state as JuggleState
-      // Chase the lowest falling ball in my lane
+      // Chase the lowest falling ball in my lane using varied joints (ankles/knees low, L/R wrists high)
       const lowest = [...st.lanes[lane].balls].sort((a, b) => a.v - b.v)[0]
       if (lowest && lowest.v < 0.85) {
         const pt = fromLocal(cal, lowest.u, lowest.v)
-        const w: JointName = lowest.u >= 0 ? 'rWrist' : 'lWrist'
-        return { action: 'relaxed', override: { [w]: pt } }
+        const joint: JointName =
+          lowest.v < 0.28
+            ? lowest.u >= 0
+              ? 'rAnkle'
+              : 'lAnkle'
+            : lowest.v < 0.45
+              ? lowest.u >= 0
+                ? 'rKnee'
+                : 'lKnee'
+              : lowest.u >= 0
+                ? 'rWrist'
+                : 'lWrist'
+        return { action: 'relaxed', override: { [joint]: pt } }
       }
       return { action: 'relaxed' }
     }

@@ -235,6 +235,57 @@ describe('G6 · Puppet Volley', () => {
     const maxVy = Math.sqrt(2 * 15 * (9 - VOLLEY_TUNING.ballRadius - 7.5))
     expect(ret.vy).toBeLessThanOrEqual(maxVy + 1e-6)
   })
+
+  it('escalates the number of balls in play over match time and keeps rallying until the last ball lands', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = puppetVolleyGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 7)
+    expect(st.balls.length).toBe(1)
+    // Enter rally past extraBallIntervalMs -> a 2nd ball spawns
+    st = { ...st, phase: 'rally', phaseStartMs: 2000, nextExtraBallMs: VOLLEY_TUNING.extraBallIntervalMs }
+    const out = puppetVolleyGame.tick(st, { frames: [] }, VOLLEY_TUNING.extraBallIntervalMs + 50, 16)
+    expect(out.state.balls.length).toBe(2)
+
+    // Drop the 2nd ball onto P2's floor while ball 1 is still high in the air -> rally MUST continue with 1 ball!
+    const multi = {
+      ...out.state,
+      ball: { x: 4, y: 7.0, vx: 0, vy: 0, lastHalf: 'P1' as const },
+      balls: [
+        { x: 4, y: 7.0, vx: 0, vy: 0, lastHalf: 'P1' as const },
+        { x: 12, y: VOLLEY_TUNING.ballRadius + 0.01, vx: 0, vy: -5, lastHalf: 'P2' as const },
+      ],
+    }
+    const afterOne = puppetVolleyGame.tick(multi, { frames: [] }, VOLLEY_TUNING.extraBallIntervalMs + 80, 16)
+    expect(afterOne.state.phase).toBe('rally')
+    expect(afterOne.state.balls.length).toBe(1)
+    expect(afterOne.state.scores.P1).toBe(1)
+  })
+
+  it('produces distinct return trajectories per joint (wrist vs knee vs ankle) and ignores head contact', () => {
+    const wristL = computeReturnVelocity(4, 3.0, 12, 0, 0, VOLLEY_TUNING.gravity.standard, 'lWrist')
+    const wristR = computeReturnVelocity(4, 3.0, 12, 0, 0, VOLLEY_TUNING.gravity.standard, 'rWrist')
+    const knee = computeReturnVelocity(4, 3.0, 12, 0, 0, VOLLEY_TUNING.gravity.standard, 'rKnee')
+    const ankle = computeReturnVelocity(4, 3.0, 12, 0, 0, VOLLEY_TUNING.gravity.standard, 'rAnkle')
+    // Left vs right wrist steer differently; knee & ankle launch progressively higher lobs
+    expect(wristL.vx).toBeGreaterThan(wristR.vx)
+    expect(knee.vy).toBeGreaterThan(wristR.vy)
+    expect(ankle.vy).toBeGreaterThan(knee.vy)
+
+    // Head contact must NOT register a hit
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = puppetVolleyGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 8)
+    st = { ...st, phase: 'rally', phaseStartMs: 2000 }
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const headScreen = { x: cal.P1.neutralHipX, y: cal.P1.F - cal.P1.H }
+    const headCourt = {
+      x: (headScreen.x - st.court.originX) / st.court.pxPerUnit,
+      y: (st.court.originY - headScreen.y) / st.court.pxPerUnit,
+    }
+    st.ball = { x: headCourt.x, y: headCourt.y, vx: 0, vy: -1, lastHalf: 'P1' }
+    const fr = frameFromActions(2016, { action: 'relaxed', override: { nose: headScreen } }, { action: 'relaxed' }, f1, f2)
+    const out = puppetVolleyGame.tick(st, { frames: [fr] }, 2016, 16)
+    expect(out.events.filter((e) => e.type === 'hit')).toHaveLength(0)
+  })
 })
 
 describe('G7 · Avatar Brawl & 1-Player Solo mode', () => {
@@ -284,6 +335,38 @@ describe('G7 · Avatar Brawl & 1-Player Solo mode', () => {
     }
     expect(res?.winner).toBe('P1')
     expect(st.finished).toBe(true)
+  })
+
+  it('advances avatar forward when punching/kicking and retreats backward when slowing down', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = avatarBrawlGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 11)
+    const startX = st.fighters.P1.x
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    // P1 throws a punch -> surges and advances forward
+    const p1PunchX = cal.P1.neutralHipX + 0.4 * cal.P1.H
+    for (let i = 0; i < 10; i++) {
+      t += 16
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { rWrist: { x: p1PunchX, y: cal.P1.neutralHipY - 0.25 * cal.P1.H } } },
+        { action: 'relaxed' },
+        f1,
+        f2,
+      )
+      st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    const peakX = st.fighters.P1.x
+    expect(peakX).toBeGreaterThan(startX + 0.4)
+
+    // P1 stops attacking for ~2.5 s -> momentum decays and avatar retreats backward
+    for (let i = 0; i < 160; i++) {
+      t += 16
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)
+      st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.fighters.P1.x).toBeLessThan(peakX - 0.5)
   })
 
   it('tracks a single player anywhere in frame and readies with one hand in 1-Player solo mode', () => {
@@ -454,6 +537,39 @@ describe('G10–G13 & Tournament Mode', () => {
     }
     expect(st.lanes.P1.jumps).toBe(2)
     expect(st.flag).toBeGreaterThan(0)
+  })
+
+  it('G13 Jump Tug: height-fair (short vs tall player equal push; raising hands overhead does not count as jump)', () => {
+    const cal = { P1: makeTestCalibration('P1', 0.7), P2: makeTestCalibration('P2', 1.0) }
+    let st = jumpTugGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 5)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    // Tall P2 raises hands overhead without jumping -> 0 jumps!
+    for (let i = 0; i < 15; i++) {
+      t += 16
+      st = jumpTugGame.tick(
+        st,
+        { frames: [frameFromActions(t, { action: 'relaxed', scale: 0.7 }, { action: 'overhead', scale: 1.0 }, f1, f2)] },
+        t,
+        16,
+      ).state
+    }
+    expect(st.lanes.P2.jumps).toBe(0)
+
+    // Both short P1 and tall P2 do 1 real jump -> equal pull, flag stays balanced at 0
+    for (let i = 0; i < 12; i++) {
+      t += 16
+      st = jumpTugGame.tick(
+        st,
+        { frames: [frameFromActions(t, { action: 'jump', scale: 0.7 }, { action: 'jump', scale: 1.0 }, f1, f2)] },
+        t,
+        16,
+      ).state
+    }
+    expect(st.lanes.P1.jumps).toBe(1)
+    expect(st.lanes.P2.jumps).toBe(1)
+    expect(st.flag).toBe(0)
   })
 
   it('Tournament Mode: enforces min 3 players, handles BYEs, sudden death tiebreaker, and crowns Champion', () => {

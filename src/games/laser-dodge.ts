@@ -69,6 +69,7 @@ export type LaserConfig = {
   lowImpact: boolean
   calibrations: Record<Lane, Calibration>
   timeLimitMs?: number
+  soloPure?: boolean
 }
 
 export type LaserEvent =
@@ -405,7 +406,7 @@ export const laserDodgeGame: Game<LaserState, GameInput, LaserConfig, LaserEvent
 
     // 4. Resolve end condition after BOTH lanes are updated on this tick
     const p1Dead = lanes.P1.lives <= 0
-    const p2Dead = lanes.P2.lives <= 0
+    const p2Dead = prev.config.soloPure ? false : lanes.P2.lives <= 0
     const timeUp = timeMs >= durationMs
 
     let result: Result | undefined

@@ -63,10 +63,10 @@ export function defaultDims(scale = 1): BodyDims {
   }
 }
 
-export function neutralHip(lane: Lane, scale = 1): Vec {
+export function neutralHip(lane: Lane, scale = 1, centerX?: number): Vec {
   const floorY = 640
   const hipY = floorY - (120 + 118) * scale
-  return { x: lane === 'P1' ? 320 : 960, y: hipY }
+  return { x: centerX ?? (lane === 'P1' ? 320 : 960), y: hipY }
 }
 
 const ACTION_DESC: Partial<Record<SyntheticAction, Descriptor>> = {
@@ -142,10 +142,11 @@ const ACTION_DESC: Partial<Record<SyntheticAction, Descriptor>> = {
 export function buildSyntheticPose(
   lane: Lane,
   st: SyntheticPlayerState,
+  centerX?: number,
 ): Record<JointName, { x: number; y: number; confidence: number }> | null {
   if (st.action === 'missing') return null
   const dims = defaultDims(st.scale)
-  const hip = neutralHip(lane, st.scale)
+  const hip = neutralHip(lane, st.scale, centerX)
   const H = (dims.limbs.thigh + dims.limbs.shin + dims.limbs.torso + dims.limbs.neck)
   const dir = lane === 'P1' ? 1 : -1
 
@@ -217,11 +218,20 @@ export class SyntheticPoseProvider implements PoseProvider {
   }
   /** Optional detector order swap (for A02 testing). */
   reverseOrder = false
+  /** When true (Pure Solo wide arena), P1 stands centered at x = 0.5 * SYNTH_W and P2 is omitted. */
+  centerSolo = false
+  /**
+   * When true (default in /simulator), applies organic human motion: smooth limb
+   * transitions, breathing/weight-shift sway, erratic hand fidgeting, and micro-jitter.
+   * Kept false by default for deterministic unit/E2E tests.
+   */
+  humanMotion = false
   /** Simulated slow tracking interval in ms (0 = normal 30 Hz). */
   throttleMs = 0
   private lastEmitMs = -Infinity
   private sampleTimes: number[] = []
   private ready = false
+  private smoothed: Partial<Record<Lane, Record<JointName, { x: number; y: number; confidence: number }>>> = {}
 
   async init(): Promise<void> {
     this.ready = true
@@ -241,14 +251,109 @@ export class SyntheticPoseProvider implements PoseProvider {
     this.players[lane].override = override
   }
 
+  private applyHumanMotion(
+    lane: Lane,
+    target: Record<JointName, { x: number; y: number; confidence: number }> | null,
+    nowMs: number,
+    dtS: number,
+  ): Record<JointName, { x: number; y: number; confidence: number }> | null {
+    if (!target || !this.humanMotion) {
+      if (target) this.smoothed[lane] = target
+      else delete this.smoothed[lane]
+      return target
+    }
+
+    const t = nowMs / 1000
+    const phase = lane === 'P1' ? 0 : 2.71
+    // Whole-body roaming & stepping around the play area (wider roam in Pure Solo!)
+    const maxRoam = this.centerSolo ? 175 : 92
+    const roamRaw =
+      Math.sin(t * 0.42 + phase) * 0.55 +
+      Math.sin(t * 0.97 + phase * 1.6) * 0.3 +
+      Math.sin(t * 1.63 + phase * 0.8) * 0.15
+    const roamX = roamRaw * maxRoam
+    // Approximate horizontal walking velocity to drive subtle alternating foot steps
+    const roamVel =
+      (Math.cos(t * 0.42 + phase) * 0.42 * 0.55 +
+        Math.cos(t * 0.97 + phase * 1.6) * 0.97 * 0.3 +
+        Math.cos(t * 1.63 + phase * 0.8) * 1.63 * 0.15) *
+      maxRoam
+    const movingAmt = Math.min(1, Math.abs(roamVel) / 45)
+    const stepCycle = Math.sin(t * 6.5 + phase)
+
+    // Upper-body weight shift + bounce + occasional erratic twitch
+    const swayX =
+      Math.sin(t * 1.25 + phase) * 16 +
+      Math.sin(t * 2.95 + phase * 1.7) * 8 +
+      Math.sin(t * 5.9 + phase * 0.6) * 4
+    const breatheY =
+      Math.sin(t * 2.1 + phase) * 5 +
+      Math.sin(t * 4.7 + phase * 1.3) * 3 -
+      movingAmt * Math.abs(stepCycle) * 7
+    // Occasional brief erratic twitch impulse (shifting footing or waving)
+    const twitchGate = Math.sin(t * 0.73 + phase * 2.1) > 0.88 ? Math.sin(t * 13.5 + phase) : 0
+
+    // Keep whole-body roam safely inside the player's lane
+    const laneMinX = this.centerSolo ? 90 : lane === 'P1' ? 75 : SYNTH_W * 0.54 + 45
+    const laneMaxX = this.centerSolo ? SYNTH_W - 90 : lane === 'P1' ? SYNTH_W * 0.46 - 45 : SYNTH_W - 75
+
+    const prev = this.smoothed[lane]
+    // Exponential smoothing so limbs glide organically instead of teleporting
+    const baseAlpha = 1 - Math.exp(-Math.max(0.008, dtS) * 14)
+    const out = {} as Record<JointName, { x: number; y: number; confidence: number }>
+    const keys = Object.keys(target) as JointName[]
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]
+      const dst = target[k]
+      const isExtremity = k === 'lWrist' || k === 'rWrist' || k === 'lElbow' || k === 'rElbow'
+      const isFoot = k === 'lAnkle' || k === 'rAnkle'
+      const isKnee = k === 'lKnee' || k === 'rKnee'
+      const jPhase = phase + i * 1.37
+      // Extremities fidget more erratically than hips/feet
+      const jitterX = isExtremity
+        ? Math.sin(t * 3.9 + jPhase) * 14 + Math.sin(t * 8.3 + jPhase * 1.4) * 6 + twitchGate * 16
+        : isFoot
+          ? (k === 'lAnkle' ? stepCycle : -stepCycle) * movingAmt * 18
+          : Math.sin(t * 2.4 + jPhase) * 5
+      const jitterY = isExtremity
+        ? Math.cos(t * 3.3 + jPhase) * 12 + Math.sin(t * 7.6 + jPhase) * 5 + twitchGate * 12
+        : isFoot
+          ? -Math.max(0, k === 'lAnkle' ? stepCycle : -stepCycle) * movingAmt * 16
+          : isKnee
+            ? -Math.max(0, k === 'lKnee' ? stepCycle : -stepCycle) * movingAmt * 10
+            : Math.cos(t * 2.2 + jPhase) * 4
+
+      const rawTx = dst.x + roamX + (isFoot ? swayX * 0.25 : swayX) + jitterX
+      const tx = Math.max(laneMinX, Math.min(laneMaxX, rawTx))
+      const ty = dst.y + (isFoot ? 0 : breatheY) + jitterY
+
+      if (prev && prev[k]) {
+        // Slightly varied per-joint responsiveness gives natural follow-through
+        const alpha = Math.min(1, baseAlpha * (isExtremity ? 0.82 : 1.05))
+        out[k] = {
+          x: prev[k].x + (tx - prev[k].x) * alpha,
+          y: prev[k].y + (ty - prev[k].y) * alpha,
+          confidence: dst.confidence,
+        }
+      } else {
+        out[k] = { x: tx, y: ty, confidence: dst.confidence }
+      }
+    }
+    this.smoothed[lane] = out
+    return out
+  }
+
   process(_video: HTMLVideoElement | null, nowMs: number): RawFrame | null {
     if (!this.ready) return null
     const minStep = this.throttleMs > 0 ? this.throttleMs : 1000 / 30
     if (nowMs - this.lastEmitMs < minStep) return null
+    const dtS = Number.isFinite(this.lastEmitMs) ? Math.min(0.1, (nowMs - this.lastEmitMs) / 1000) : 1 / 30
     this.lastEmitMs = nowMs
 
-    const p1 = buildSyntheticPose('P1', this.players.P1)
-    const p2 = buildSyntheticPose('P2', this.players.P2)
+    const rawP1 = buildSyntheticPose('P1', this.players.P1, this.centerSolo ? SYNTH_W * 0.5 : undefined)
+    const rawP2 = this.centerSolo ? null : buildSyntheticPose('P2', this.players.P2)
+    const p1 = this.applyHumanMotion('P1', rawP1, nowMs, dtS)
+    const p2 = this.applyHumanMotion('P2', rawP2, nowMs, dtS)
     const poses = []
     if (this.reverseOrder) {
       if (p2) poses.push(fromDisplayPose(p2, SYNTH_W, SYNTH_H))

@@ -12,6 +12,7 @@ import { fromDisplayPose } from '../src/core/landmarks'
 import type { Calibration } from '../src/core/calibration'
 import type { FrameInput, Game, GameInput, Lane, PlayerFrame } from '../src/core/types'
 import { MatchEngine } from '../src/core/engine'
+import { HighScoreStore } from '../src/core/highscores'
 import { CIRCUIT_ORDER, GAME_ORDER } from '../src/core/types'
 
 export function makeTestCalibration(lane: Lane, scale = 1): Calibration {
@@ -270,5 +271,29 @@ suite('Small Room Mode calibration', () => {
     expect(res).not.toBeNull()
     expect(res!.H).toBeGreaterThan(250)
     expect(res!.F).toBeGreaterThan(res!.neutralHipY)
+  })
+})
+
+suite('Pure Solo HighScoreStore', () => {
+  it('tracks personal bests for higher-is-better and lower-is-better games', () => {
+    const store = new HighScoreStore()
+    const r1 = store.record('laser-dodge', 450)
+    expect(r1.isNewBest).toBe(true)
+    expect(r1.best).toBe(450)
+    const r2 = store.record('laser-dodge', 300)
+    expect(r2.isNewBest).toBe(false)
+    expect(r2.best).toBe(450)
+    const r3 = store.record('laser-dodge', 620)
+    expect(r3.isNewBest).toBe(true)
+    expect(r3.previousBest).toBe(450)
+
+    // Punch Lines: lower hits taken is better
+    const p1 = store.record('punch-lines', 4)
+    expect(p1.isNewBest).toBe(true)
+    const p2 = store.record('punch-lines', 6)
+    expect(p2.isNewBest).toBe(false)
+    const p3 = store.record('punch-lines', 1)
+    expect(p3.isNewBest).toBe(true)
+    expect(p3.best).toBe(1)
   })
 })

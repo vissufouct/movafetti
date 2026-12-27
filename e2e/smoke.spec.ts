@@ -169,13 +169,14 @@ test('A12 & A13: complete full 6-game Party Circuit without reload under Mute + 
   await page.getByRole('button', { name: /Continue to Calibration|Skip to Arena/ }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
 
-  // Play all 6 games in circuit order without reload (hands-free: straight to Ready / Intro -> Ready!)
+  // Play all 6 games in circuit order without reload (hands-free: big How-to-Play card with Hand-Up countdown!)
   for (let i = 0; i < 6; i++) {
-    if (i > 0) {
-      await page.getByRole('button', { name: /Skip to Arena/ }).click()
-    }
     await page.waitForTimeout(900)
-    await page.getByRole('button', { name: 'Start Match' }).click()
+    if (i > 0) {
+      await page.getByRole('button', { name: /Start Countdown Now/ }).click()
+    } else {
+      await page.getByRole('button', { name: 'Start Match' }).click()
+    }
     await page.waitForFunction(
       () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().screen === 'play',
       undefined,
@@ -257,12 +258,12 @@ test('simulator is hidden on / and active on /simulator for both 1P and 2P', asy
   await expect(page.getByTestId('simulator-studio')).toBeVisible()
   await expect(page.getByTestId('test-mode-badge')).toBeVisible()
 
-  // Launch a 2P simulated match directly
+  // Launch a 2P simulated match directly (How-to-Play animation -> Auto-Sim hand up -> 3-2-1 -> play)
   await page.getByRole('button', { name: /Enter Simulated Match/ }).click()
   await page.waitForFunction(
     () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().screen === 'play',
     undefined,
-    { timeout: 6000 },
+    { timeout: 10000 },
   )
 
   // Switch to 1P and launch Avatar Brawl directly
@@ -275,7 +276,7 @@ test('simulator is hidden on / and active on /simulator for both 1P and 2P', asy
       return s.screen === 'play' && s.selectedGame === 'avatar-brawl'
     },
     undefined,
-    { timeout: 6000 },
+    { timeout: 10000 },
   )
 })
 

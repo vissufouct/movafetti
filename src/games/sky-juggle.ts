@@ -128,7 +128,10 @@ export const skyJuggleGame: Game<JuggleState, GameInput, JuggleConfig, JuggleEve
     }
 
     const latestFrame: FrameInput | null = input.frames.length > 0 ? input.frames[input.frames.length - 1] : null
-    const joints: JointName[] = prev.config.lowImpact ? ['lWrist', 'rWrist'] : ['lWrist', 'rWrist', 'nose', 'lKnee', 'rKnee']
+    // Head and shoulders excluded — wrists, knees, and ankles only (wrists only in Low Impact)
+    const joints: JointName[] = prev.config.lowImpact
+      ? ['lWrist', 'rWrist']
+      : ['lWrist', 'rWrist', 'lKnee', 'rKnee', 'lAnkle', 'rAnkle']
 
     for (const lane of LANES) {
       const ls = lanes[lane]

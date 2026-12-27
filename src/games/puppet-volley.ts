@@ -27,6 +27,11 @@ export const VOLLEY_TUNING = {
   netRestReplayMs: 1000,
   playerCooldownMs: 180,
   winScore: 5,
+  durationMs: 60_000,
+  /** Extra ball spawns every 10 s of match time (up to maxBalls) during rallies. */
+  extraBallIntervalMs: 10_000,
+  staggerDropMs: 2200,
+  maxBalls: 4,
 }
 
 export type CourtTransform = {
@@ -97,6 +102,11 @@ export type VolleyState = {
   timeMs: number
   receiver: Lane
   ball: VolleyBall
+  /** All active balls in play (escalates from 1 up to 4 over match time). */
+  balls: VolleyBall[]
+  /** Next timestamp when an additional ball can drop in during a rally. */
+  nextExtraBallMs: number
+  lastExtraBallAtMs: number
   scores: Record<Lane, number>
   returns: Record<Lane, number>
   currentRally: number
@@ -112,7 +122,6 @@ export type VolleyState = {
 }
 
 const CONTACT_JOINTS: readonly { name: JointName; kind: keyof typeof VOLLEY_TUNING.baseRadii }[] = [
-  { name: 'nose', kind: 'head' },
   { name: 'lWrist', kind: 'wrist' },
   { name: 'rWrist', kind: 'wrist' },
   { name: 'lKnee', kind: 'knee' },
@@ -128,9 +137,9 @@ export function contactRadius(kind: keyof typeof VOLLEY_TUNING.baseRadii, cfg: V
 }
 
 /**
- * Compute return velocity using the PRD §4 G6 formula, with ceiling clamping:
- * vx = (targetX - x) / T, vy = (1.8 - y + 0.5*g*T^2)/T + upwardBoost,
- * clamped to sqrt(2 * g * max(0, 9 - r - y)).
+ * Compute return velocity with distinct trajectories per mapped contact joint
+ * (wrists = fast angled drive, knees = high defensive lob, ankles = deep booming kick),
+ * always clamped to the ceiling: sqrt(2 * g * max(0, 9 - r - y)).
  */
 export function computeReturnVelocity(
   ballX: number,
@@ -139,14 +148,34 @@ export function computeReturnVelocity(
   jointVx: number,
   jointVy: number,
   gravity: number,
+  joint?: JointName,
 ): { vx: number; vy: number } {
-  const T = VOLLEY_TUNING.flightTimeS
+  const toRight = targetX > ballX ? 1 : -1
+  let T = VOLLEY_TUNING.flightTimeS
+  let targetBias = 0
+  let arcBoost = 0
+  if (joint === 'lWrist' || joint === 'rWrist') {
+    // Crisp, fast drive: left wrist drives deeper, right wrist hits a sharper cross/drop angle
+    T = 1.22
+    targetBias = joint === 'lWrist' ? 0.45 * toRight : -0.55 * toRight
+  } else if (joint === 'lKnee' || joint === 'rKnee') {
+    // High defensive lob into mid-court
+    T = 1.62
+    targetBias = -0.35 * toRight
+    arcBoost = 1.15
+  } else if (joint === 'lAnkle' || joint === 'rAnkle') {
+    // Deep, sky-high kick toward the opponent's back corner
+    T = 1.78
+    targetBias = 1.25 * toRight
+    arcBoost = 1.75
+  }
+
   const clampedVx = clamp(jointVx, -VOLLEY_TUNING.maxJointSpeed, VOLLEY_TUNING.maxJointSpeed)
   const clampedVy = clamp(jointVy, -VOLLEY_TUNING.maxJointSpeed, VOLLEY_TUNING.maxJointSpeed)
   const latAdj = clamp((clampedVx / VOLLEY_TUNING.maxJointSpeed) * VOLLEY_TUNING.lateralAdjustMax, -VOLLEY_TUNING.lateralAdjustMax, VOLLEY_TUNING.lateralAdjustMax)
-  const landX = clamp(targetX + latAdj, 1.2, VOLLEY_TUNING.courtW - 1.2)
+  const landX = clamp(targetX + targetBias + latAdj, 1.2, VOLLEY_TUNING.courtW - 1.2)
   const vx = (landX - ballX) / T
-  const upBoost = clamp(Math.max(0, clampedVy) * 0.25, 0, VOLLEY_TUNING.upwardBoostMax)
+  const upBoost = clamp(Math.max(0, clampedVy) * 0.25, 0, VOLLEY_TUNING.upwardBoostMax) + arcBoost
   const rawVy = (1.8 - ballY + 0.5 * gravity * T * T) / T + upBoost
   const maxVy = Math.sqrt(2 * gravity * Math.max(0, VOLLEY_TUNING.courtH - VOLLEY_TUNING.ballRadius - ballY))
   return { vx, vy: Math.min(rawVy, maxVy) }
@@ -254,6 +283,7 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
     const n1 = clamp(displayToCourt(court, { x: config.calibrations.P1.neutralHipX, y: config.calibrations.P1.F }).x, 1.5, 6.5)
     const n2 = clamp(displayToCourt(court, { x: config.calibrations.P2.neutralHipX, y: config.calibrations.P2.F }).x, 9.5, 14.5)
     const neutralX: Record<Lane, number> = { P1: n1, P2: n2 }
+    const firstBall = makeFeedBall('P1', neutralX, config.lowImpact)
     return {
       config,
       court,
@@ -263,7 +293,10 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       phaseStartMs: 0,
       timeMs: 0,
       receiver: 'P1',
-      ball: makeFeedBall('P1', neutralX, config.lowImpact),
+      ball: firstBall,
+      balls: [firstBall],
+      nextExtraBallMs: VOLLEY_TUNING.extraBallIntervalMs,
+      lastExtraBallAtMs: -Infinity,
       scores: { P1: 0, P2: 0 },
       returns: { P1: 0, P2: 0 },
       currentRally: 0,
@@ -280,7 +313,8 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
 
   tick(prev, input, timeMs, dtMs) {
     if (prev.finished) return { state: prev, events: [] }
-    if (prev.config.timeLimitMs !== undefined && timeMs >= prev.config.timeLimitMs) {
+    const durationMs = prev.config.timeLimitMs ?? VOLLEY_TUNING.durationMs
+    if (timeMs >= durationMs) {
       const winner: Result['winner'] =
         prev.scores.P1 > prev.scores.P2 ? 'P1' : prev.scores.P2 > prev.scores.P1 ? 'P2' : 'draw'
       const reason =
@@ -299,7 +333,10 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       return { state: { ...prev, timeMs, finished: true }, events: [{ type: 'finish', result }], result }
     }
     const events: VolleyEvent[] = []
-    const ball: VolleyBall = { ...prev.ball }
+    const balls: VolleyBall[] =
+      prev.balls && prev.balls.length > 1
+        ? [{ ...prev.ball }, ...prev.balls.slice(1).map((b) => ({ ...b }))]
+        : [{ ...prev.ball }]
     const scores = { ...prev.scores }
     const returns = { ...prev.returns }
     const cooldownUntilMs = { ...prev.cooldownUntilMs }
@@ -308,9 +345,12 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       P2: { ...prev.prevJoints.P2 },
     }
     let lastHit = prev.lastHit
+    let lastScorer = prev.lastScorer
     let currentRally = prev.currentRally
     let longestRally = prev.longestRally
     let netRestMs = prev.netRestMs
+    let nextExtraBallMs = prev.nextExtraBallMs
+    let lastExtraBallAtMs = prev.lastExtraBallAtMs
 
     const latestFrame: FrameInput | null = input.frames.length > 0 ? input.frames[input.frames.length - 1] : null
 
@@ -318,7 +358,14 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       if (timeMs - prev.phaseStartMs >= VOLLEY_TUNING.feedWarnMs) {
         events.push({ type: 'feed', receiver: prev.receiver })
         return {
-          state: { ...prev, phase: 'rally', phaseStartMs: timeMs, timeMs, physAccumS: 0 },
+          state: {
+            ...prev,
+            phase: 'rally',
+            phaseStartMs: timeMs,
+            timeMs,
+            physAccumS: 0,
+            nextExtraBallMs: Math.max(timeMs + VOLLEY_TUNING.staggerDropMs, prev.nextExtraBallMs),
+          },
           events,
         }
       }
@@ -335,6 +382,7 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
             phaseStartMs: timeMs,
             timeMs,
             ball: nextBall,
+            balls: [nextBall],
             currentRally: 0,
             netRestMs: 0,
             physAccumS: 0,
@@ -347,7 +395,23 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       return { state: { ...prev, timeMs }, events }
     }
 
-    // Rally phase: fixed 1/120 s physics substeps + swept joint circle contacts
+    // Escalate number of active balls over match time (1 -> 2 -> 3 -> 4)
+    const targetBalls = Math.min(
+      VOLLEY_TUNING.maxBalls,
+      1 + Math.floor(timeMs / VOLLEY_TUNING.extraBallIntervalMs),
+    )
+    if (balls.length < targetBalls && timeMs >= nextExtraBallMs) {
+      const dropLane: Lane = balls.length % 2 === 1 ? other(prev.receiver) : prev.receiver
+      const extra = makeFeedBall(dropLane, prev.neutralX, prev.config.lowImpact)
+      // Slight horizontal offset so multiple balls don't overlap identically
+      extra.x = clamp(extra.x + (balls.length % 2 === 0 ? -0.7 : 0.7), 1.5, VOLLEY_TUNING.courtW - 1.5)
+      balls.push(extra)
+      lastExtraBallAtMs = timeMs
+      nextExtraBallMs = timeMs + VOLLEY_TUNING.staggerDropMs
+      events.push({ type: 'feed', receiver: dropLane })
+    }
+
+    // Rally phase: fixed 1/120 s physics substeps + swept joint circle contacts for ALL active balls
     let physAccumS = prev.physAccumS + dtMs / 1000
     const stepS = VOLLEY_TUNING.physicsStepS
     const jointsToTest = prev.config.lowImpact
@@ -375,56 +439,136 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
 
     while (physAccumS >= stepS) {
       physAccumS -= stepS
-      const prevBallX = ball.x
-      const prevBallY = ball.y
-      const stepRes = stepBallPhysics(ball, prev.gravity, stepS)
+      let anyTouchingNet = false
 
-      // Check swept circle contacts for earliest valid contact in owner's lane
-      let earliest: { t: number; lane: Lane; joint: JointName; v: Vec; p: Vec; r: number } | null = null
-      for (const lane of LANES) {
-        if (timeMs < cooldownUntilMs[lane]) continue
-        const inOwnerHalf = lane === 'P1' ? ball.x < VOLLEY_TUNING.netX : ball.x > VOLLEY_TUNING.netX
-        if (!inOwnerHalf) continue
-        for (const cj of jointsToTest) {
-          const cur = curJoints[lane][cj.name]
-          if (!cur) continue
-          // Restrict contact point to owner's lane
-          if (lane === 'P1' && cur.p.x >= VOLLEY_TUNING.netX) continue
-          if (lane === 'P2' && cur.p.x <= VOLLEY_TUNING.netX) continue
-          const prevP = prevJoints[lane][cj.name] ?? cur.p
-          const rSum = VOLLEY_TUNING.ballRadius + contactRadius(cj.kind, prev.config)
-          // Relative segment (ball - joint) from start to end of step
-          const p0 = { x: prevBallX - prevP.x, y: prevBallY - prevP.y }
-          const p1 = { x: ball.x - cur.p.x, y: ball.y - cur.p.y }
-          const hitT = segmentCircleEntry(p0, p1, rSum)
-          if (hitT !== null && (!earliest || hitT < earliest.t)) {
-            earliest = { t: hitT, lane, joint: cj.name, v: cur.v, p: cur.p, r: rSum }
+      for (let bi = balls.length - 1; bi >= 0; bi--) {
+        const ball = balls[bi]
+        const prevBallX = ball.x
+        const prevBallY = ball.y
+        const stepRes = stepBallPhysics(ball, prev.gravity, stepS)
+
+        // Check swept circle contacts for earliest valid contact in owner's lane
+        let earliest: { t: number; lane: Lane; joint: JointName; v: Vec; p: Vec; r: number } | null = null
+        for (const lane of LANES) {
+          if (timeMs < cooldownUntilMs[lane]) continue
+          const inOwnerHalf = lane === 'P1' ? ball.x < VOLLEY_TUNING.netX : ball.x > VOLLEY_TUNING.netX
+          if (!inOwnerHalf) continue
+          for (const cj of jointsToTest) {
+            const cur = curJoints[lane][cj.name]
+            if (!cur) continue
+            // Restrict contact point to owner's lane
+            if (lane === 'P1' && cur.p.x >= VOLLEY_TUNING.netX) continue
+            if (lane === 'P2' && cur.p.x <= VOLLEY_TUNING.netX) continue
+            const prevP = prevJoints[lane][cj.name] ?? cur.p
+            const rSum = VOLLEY_TUNING.ballRadius + contactRadius(cj.kind, prev.config)
+            const p0 = { x: prevBallX - prevP.x, y: prevBallY - prevP.y }
+            const p1 = { x: ball.x - cur.p.x, y: ball.y - cur.p.y }
+            const hitT = segmentCircleEntry(p0, p1, rSum)
+            if (hitT !== null && (!earliest || hitT < earliest.t)) {
+              earliest = { t: hitT, lane, joint: cj.name, v: cur.v, p: cur.p, r: rSum }
+            }
+          }
+        }
+
+        if (earliest) {
+          const opp = other(earliest.lane)
+          const ret = computeReturnVelocity(ball.x, ball.y, prev.neutralX[opp], earliest.v.x, earliest.v.y, prev.gravity, earliest.joint)
+          ball.vx = ret.vx
+          ball.vy = ret.vy
+          const d = dist(ball, earliest.p)
+          if (d < earliest.r && d > 1e-6) {
+            ball.x = earliest.p.x + ((ball.x - earliest.p.x) / d) * (earliest.r + 0.02)
+            ball.y = earliest.p.y + ((ball.y - earliest.p.y) / d) * (earliest.r + 0.02)
+          }
+          cooldownUntilMs[earliest.lane] = timeMs + VOLLEY_TUNING.playerCooldownMs
+          returns[earliest.lane] += 1
+          currentRally += 1
+          longestRally = Math.max(longestRally, currentRally)
+          lastHit = { lane: earliest.lane, joint: earliest.joint, atMs: timeMs }
+          netRestMs = 0
+          events.push({ type: 'hit', lane: earliest.lane, joint: earliest.joint, x: ball.x, y: ball.y })
+          continue
+        }
+
+        if (stepRes.touchingNet) anyTouchingNet = true
+
+        if (stepRes.hitFloor) {
+          const landedHalf: Lane =
+            ball.x < VOLLEY_TUNING.netX - 1e-4
+              ? 'P1'
+              : ball.x > VOLLEY_TUNING.netX + 1e-4
+                ? 'P2'
+                : ball.lastHalf
+          const scorer = other(landedHalf)
+          scores[scorer] += 1
+          lastScorer = scorer
+          events.push({ type: 'point', scorer, scores: { ...scores } })
+
+          if (scores[scorer] >= VOLLEY_TUNING.winScore) {
+            const result: Result = {
+              winner: scorer,
+              reason: `${scorer} reached ${VOLLEY_TUNING.winScore} points (${scores.P1}–${scores.P2}).`,
+              scores: { ...scores },
+              stats: {
+                P1: { longestRally, returns: returns.P1 },
+                P2: { longestRally, returns: returns.P2 },
+              },
+            }
+            events.push({ type: 'finish', result })
+            return {
+              state: {
+                ...prev,
+                timeMs,
+                ball: balls[0],
+                balls,
+                nextExtraBallMs,
+                lastExtraBallAtMs,
+                scores,
+                returns,
+                currentRally,
+                longestRally,
+                lastScorer: scorer,
+                finished: true,
+              },
+              events,
+              result,
+            }
+          }
+
+          // Multi-ball rule: if other balls are still in the air, remove ONLY this
+          // grounded ball and keep the rally going until the LAST ball hits the ground!
+          if (balls.length > 1) {
+            balls.splice(bi, 1)
+            continue
+          }
+
+          return {
+            state: {
+              ...prev,
+              phase: 'point-freeze',
+              phaseStartMs: timeMs,
+              timeMs,
+              receiver: landedHalf,
+              ball: balls[0],
+              balls,
+              nextExtraBallMs,
+              lastExtraBallAtMs,
+              scores,
+              returns,
+              currentRally,
+              longestRally,
+              cooldownUntilMs,
+              lastHit,
+              lastScorer: scorer,
+              netRestMs: 0,
+              physAccumS: 0,
+            },
+            events,
           }
         }
       }
 
-      if (earliest) {
-        const opp = other(earliest.lane)
-        const ret = computeReturnVelocity(ball.x, ball.y, prev.neutralX[opp], earliest.v.x, earliest.v.y, prev.gravity)
-        ball.vx = ret.vx
-        ball.vy = ret.vy
-        // Separate ball from contact circle along normal
-        const d = dist(ball, earliest.p)
-        if (d < earliest.r && d > 1e-6) {
-          ball.x = earliest.p.x + ((ball.x - earliest.p.x) / d) * (earliest.r + 0.02)
-          ball.y = earliest.p.y + ((ball.y - earliest.p.y) / d) * (earliest.r + 0.02)
-        }
-        cooldownUntilMs[earliest.lane] = timeMs + VOLLEY_TUNING.playerCooldownMs
-        returns[earliest.lane] += 1
-        currentRally += 1
-        longestRally = Math.max(longestRally, currentRally)
-        lastHit = { lane: earliest.lane, joint: earliest.joint, atMs: timeMs }
-        netRestMs = 0
-        events.push({ type: 'hit', lane: earliest.lane, joint: earliest.joint, x: ball.x, y: ball.y })
-        continue
-      }
-
-      if (stepRes.touchingNet) {
+      if (anyTouchingNet) {
         netRestMs += stepS * 1000
         if (netRestMs >= VOLLEY_TUNING.netRestReplayMs) {
           events.push({ type: 'net-replay' })
@@ -436,6 +580,7 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
               phaseStartMs: timeMs,
               timeMs,
               ball: replayBall,
+              balls: [replayBall],
               netRestMs: 0,
               physAccumS: 0,
             },
@@ -444,70 +589,6 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
         }
       } else {
         netRestMs = 0
-      }
-
-      if (stepRes.hitFloor) {
-        // Exact centre landing uses lastOccupiedHalf
-        const landedHalf: Lane =
-          ball.x < VOLLEY_TUNING.netX - 1e-4
-            ? 'P1'
-            : ball.x > VOLLEY_TUNING.netX + 1e-4
-              ? 'P2'
-              : ball.lastHalf
-        const scorer = other(landedHalf)
-        scores[scorer] += 1
-        events.push({ type: 'point', scorer, scores: { ...scores } })
-
-        // First to five wins immediately — NO new serve (A11)!
-        if (scores[scorer] >= VOLLEY_TUNING.winScore) {
-          const result: Result = {
-            winner: scorer,
-            reason: `${scorer} reached ${VOLLEY_TUNING.winScore} points (${scores.P1}–${scores.P2}).`,
-            scores: { ...scores },
-            stats: {
-              P1: { longestRally, returns: returns.P1 },
-              P2: { longestRally, returns: returns.P2 },
-            },
-          }
-          events.push({ type: 'finish', result })
-          return {
-            state: {
-              ...prev,
-              timeMs,
-              ball,
-              scores,
-              returns,
-              currentRally,
-              longestRally,
-              lastScorer: scorer,
-              finished: true,
-            },
-            events,
-            result,
-          }
-        }
-
-        // Freeze immediately for 1.5 s, then feed the player who conceded
-        return {
-          state: {
-            ...prev,
-            phase: 'point-freeze',
-            phaseStartMs: timeMs,
-            timeMs,
-            receiver: landedHalf,
-            ball,
-            scores,
-            returns,
-            currentRally,
-            longestRally,
-            cooldownUntilMs,
-            lastHit,
-            lastScorer: scorer,
-            netRestMs: 0,
-            physAccumS: 0,
-          },
-          events,
-        }
       }
     }
 
@@ -523,13 +604,17 @@ export const puppetVolleyGame: Game<VolleyState, GameInput, VolleyConfig, Volley
       state: {
         ...prev,
         timeMs,
-        ball,
+        ball: balls[0],
+        balls,
+        nextExtraBallMs,
+        lastExtraBallAtMs,
         scores,
         returns,
         currentRally,
         longestRally,
         cooldownUntilMs,
         lastHit,
+        lastScorer,
         netRestMs,
         prevJoints,
         physAccumS,

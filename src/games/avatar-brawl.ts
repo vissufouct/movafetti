@@ -13,8 +13,16 @@ export const BRAWL_TUNING = {
   startP2X: 10.8,
   minSpacing: 1.5,
   /** Movement sensitivity: horizontal hip offset u maps to avatar velocity (arena units/s). */
-  moveDeadzoneU: 0.08,
-  moveSpeed: 6.2,
+  moveDeadzoneU: 0.12,
+  moveSpeed: 3.2,
+  /** Attack-driven forward momentum vs idle retreat speed (arena units/s). */
+  advanceSpeed: 4.2,
+  retreatSpeed: 2.6,
+  aggressionDecayPerS: 0.34,
+  retreatAfterIdleMs: 900,
+  strikeSurgePunch: 0.55,
+  strikeSurgeKick: 0.72,
+  strikeSurgeSpecial: 0.9,
   punchDmg: { easy: 8, standard: 10, expert: 13 } as Record<Difficulty, number>,
   kickDmg: { easy: 11, standard: 14, expert: 18 } as Record<Difficulty, number>,
   specialDmg: 22,
@@ -64,6 +72,9 @@ export type FighterState = {
   punchArmed: boolean
   kickArmed: boolean
   specialArmed: boolean
+  /** Attack momentum (0..1): increases with punches/kicks -> advances forward; decays -> retreats backward. */
+  aggression: number
+  lastStrikeMs: number
   /** Live body-driven posture offsets for rendering the articulated fighter avatar. */
   pose: {
     lean: number // -1..1
@@ -101,6 +112,8 @@ const freshFighter = (lane: Lane): FighterState => ({
   punchArmed: true,
   kickArmed: true,
   specialArmed: true,
+  aggression: 0.3,
+  lastStrikeMs: -Infinity,
   pose: { lean: 0, lHandX: -0.2, lHandY: 0.62, rHandX: 0.2, rHandY: 0.62, lFootY: 0, rFootY: 0, crouch: 0 },
 })
 
@@ -162,6 +175,18 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
       // Expire temporary move animations
       if (f.move !== 'idle' && f.move !== 'block' && timeMs > f.moveUntilMs) {
         f.move = 'idle'
+      }
+
+      // Smoothly decay attack momentum: high aggression -> push forward; slowing down -> retreat backward!
+      f.aggression = Math.max(0, f.aggression - BRAWL_TUNING.aggressionDecayPerS * dtS)
+      if (f.move !== 'hitstun' && !f.blocking) {
+        if (f.aggression > 0.32) {
+          const pushFrac = clamp((f.aggression - 0.32) / 0.68, 0, 1)
+          f.x = clamp(f.x + f.facing * pushFrac * BRAWL_TUNING.advanceSpeed * dtS, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
+        } else if (f.aggression < 0.2 && timeMs - f.lastStrikeMs >= BRAWL_TUNING.retreatAfterIdleMs) {
+          const backFrac = clamp((0.2 - f.aggression) / 0.2, 0.25, 1)
+          f.x = clamp(f.x - f.facing * backFrac * BRAWL_TUNING.retreatSpeed * dtS, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
+        }
       }
 
       if (!pf || !pf.valid) {
@@ -229,6 +254,9 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           f.move = 'special'
           f.moveUntilMs = timeMs + BRAWL_TUNING.attackAnimMs + 100
           f.cooldownUntilMs = timeMs + BRAWL_TUNING.specialCooldownMs
+          f.aggression = Math.min(1, f.aggression + 0.55)
+          f.lastStrikeMs = timeMs
+          f.x = clamp(f.x + f.facing * BRAWL_TUNING.strikeSurgeSpecial, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
           triggeredAttacks.push({ lane, move: 'special' })
           events.push({ type: 'attack', lane, move: 'special' })
         } else if ((prev.config.lowImpact ? highHands : maxFootLift >= 0.2) && f.kickArmed) {
@@ -236,6 +264,9 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           f.move = 'kick'
           f.moveUntilMs = timeMs + BRAWL_TUNING.attackAnimMs
           f.cooldownUntilMs = timeMs + BRAWL_TUNING.kickCooldownMs
+          f.aggression = Math.min(1, f.aggression + 0.45)
+          f.lastStrikeMs = timeMs
+          f.x = clamp(f.x + f.facing * BRAWL_TUNING.strikeSurgeKick, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
           triggeredAttacks.push({ lane, move: 'kick' })
           events.push({ type: 'attack', lane, move: 'kick' })
         } else if (maxHandReach >= 0.28 && f.punchArmed) {
@@ -243,6 +274,9 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           f.move = 'punch'
           f.moveUntilMs = timeMs + BRAWL_TUNING.attackAnimMs
           f.cooldownUntilMs = timeMs + BRAWL_TUNING.punchCooldownMs
+          f.aggression = Math.min(1, f.aggression + 0.36)
+          f.lastStrikeMs = timeMs
+          f.x = clamp(f.x + f.facing * BRAWL_TUNING.strikeSurgePunch, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
           triggeredAttacks.push({ lane, move: 'punch' })
           events.push({ type: 'attack', lane, move: 'punch' })
         }

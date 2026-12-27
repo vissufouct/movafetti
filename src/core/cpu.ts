@@ -69,12 +69,29 @@ export class SoloCpuPartner {
       }
     } else if (gameId === 'puppet-volley' && state) {
       const st = state as VolleyState
-      if (st.phase === 'rally' && st.ball.x > 8.1 && st.ball.y < 5.5) {
-        // Reach P2's left wrist toward the ball to rally it back!
-        const target = courtToDisplay(st.court, { x: st.ball.x, y: st.ball.y })
+      const balls = st.balls?.length ? st.balls : [st.ball]
+      const incoming = balls
+        .filter((b) => b.x > 8.1 && b.y < 5.5)
+        .sort((a, b) => a.y - b.y)[0]
+      if (st.phase === 'rally' && incoming) {
+        // Use varied body contact points (ankles low, knees mid, L/R wrists high) to rally it back!
+        const target = courtToDisplay(st.court, { x: incoming.x, y: incoming.y })
         const missChance = difficulty === 'easy' ? 0.35 : difficulty === 'expert' ? 0.08 : 0.2
         if (((Math.floor(t / 1500) * 37) % 100) / 100 > missChance) {
-          override = { lWrist: target }
+          const onRight = target.x >= this.calibration.neutralHipX
+          const joint =
+            incoming.y < 1.95
+              ? onRight
+                ? 'rAnkle'
+                : 'lAnkle'
+              : incoming.y < 3.25
+                ? onRight
+                  ? 'rKnee'
+                  : 'lKnee'
+                : onRight
+                  ? 'rWrist'
+                  : 'lWrist'
+          override = { [joint]: target }
         }
       }
     } else if (gameId === 'pose-copycat' && state) {

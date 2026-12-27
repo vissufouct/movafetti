@@ -1,4 +1,5 @@
 import type { ContentRect } from '../core/transform'
+import type { ReadyState } from '../core/readiness'
 import type { GameId } from '../core/types'
 import { GAMES } from '../core/strings'
 
@@ -133,6 +134,7 @@ export function drawGameIntro(
   gameId: GameId,
   elapsedMs: number,
   solo: boolean,
+  readyState?: ReadyState,
 ) {
   const g = GAMES[gameId]
   const t = (elapsedMs % 2000) / 2000
@@ -141,40 +143,46 @@ export function drawGameIntro(
   const cy = rect.y + rect.h / 2
 
   ctx.save()
-  ctx.fillStyle = 'rgba(6, 11, 24, 0.86)'
+  ctx.fillStyle = 'rgba(6, 11, 24, 0.88)'
   ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
 
-  const cw = Math.min(rect.w * 0.84, 780)
-  const ch = Math.min(rect.h * 0.72, 460)
+  // Large, Retina-scaled How-to-Play card filling ~88% width × ~78% height
+  const cw = rect.w * 0.88
+  const ch = rect.h * 0.78
   const x0 = cx - cw / 2
-  const y0 = cy - ch / 2 - 14
+  const y0 = cy - ch / 2 - rect.h * 0.03
+  const pad = Math.max(20, Math.round(cw * 0.032))
+  const headerH = Math.round(ch * 0.19)
+  const footerH = Math.round(ch * 0.18)
+
   ctx.fillStyle = '#0f172a'
-  ctx.strokeStyle = P1
-  ctx.lineWidth = 3
+  ctx.strokeStyle = readyState?.countdownDigit ? GOLD : P1
+  ctx.lineWidth = Math.max(4, Math.round(rect.h * 0.005))
   ctx.beginPath()
-  ctx.roundRect(x0, y0, cw, ch, 20)
+  ctx.roundRect(x0, y0, cw, ch, Math.max(20, Math.round(cw * 0.02)))
   ctx.fill()
   ctx.stroke()
 
   ctx.fillStyle = '#ffffff'
-  ctx.font = `italic 900 ${Math.round(Math.min(34, cw * 0.052))}px "Arial Black", Impact, system-ui, sans-serif`
+  ctx.font = `italic 900 ${Math.max(28, Math.round(ch * 0.078))}px "Arial Black", Impact, system-ui, sans-serif`
   ctx.textAlign = 'center'
-  ctx.fillText(g.title.toUpperCase(), cx, y0 + 42)
+  ctx.textBaseline = 'middle'
+  ctx.fillText(g.title.toUpperCase(), cx, y0 + headerH * 0.42)
 
   ctx.fillStyle = '#cbd5e1'
-  ctx.font = `700 ${Math.round(Math.min(18, cw * 0.028))}px system-ui, sans-serif`
-  ctx.fillText(SHORT_SUB[gameId], cx, y0 + 70)
+  ctx.font = `700 ${Math.max(18, Math.round(ch * 0.042))}px system-ui, sans-serif`
+  ctx.fillText(SHORT_SUB[gameId], cx, y0 + headerH * 0.78)
 
-  const stageX = x0 + 28
-  const stageY = y0 + 92
-  const stageW = cw - 56
-  const stageH = ch - 146
-  const floorY = stageY + stageH - 22
-  const figH = Math.min(stageH * 0.68, 165)
+  const stageX = x0 + pad
+  const stageY = y0 + headerH
+  const stageW = cw - pad * 2
+  const stageH = ch - headerH - footerH
+  const floorY = stageY + stageH - Math.max(20, Math.round(stageH * 0.08))
+  const figH = Math.min(stageH * 0.68, stageW * 0.26)
 
   ctx.fillStyle = '#080e1c'
   ctx.beginPath()
-  ctx.roundRect(stageX, stageY, stageW, stageH, 14)
+  ctx.roundRect(stageX, stageY, stageW, stageH, Math.max(14, Math.round(cw * 0.015)))
   ctx.fill()
 
   const p1X = solo && (gameId === 'pose-wall' || gameId === 'laser-dodge' || gameId === 'rhythm-strike') ? cx : stageX + stageW * 0.28
@@ -402,16 +410,65 @@ export function drawGameIntro(
     drawTag(ctx, cx, stageY + 22, 'JUMP FAST → PUSH FLAG!', GOLD)
   }
 
-  const barW = cw - 56
-  const barY = y0 + ch - 34
-  ctx.fillStyle = '#1e293b'
-  ctx.beginPath()
-  ctx.roundRect(x0 + 28, barY, barW, 10, 5)
-  ctx.fill()
-  ctx.fillStyle = P1
-  ctx.beginPath()
-  ctx.roundRect(x0 + 28, barY, barW * prog, 10, 5)
-  ctx.fill()
+  const footerTop = y0 + ch - footerH
+  if (readyState) {
+    // Hand-up readiness & 3-2-1 countdown integrated directly into the big How-to-Play card!
+    const p1Pct = Math.max(0, Math.min(1, readyState.lanes.P1.progress))
+    const p2Pct = Math.max(0, Math.min(1, readyState.lanes.P2.progress))
+    const combinedPct = solo ? p1Pct : (p1Pct + p2Pct) / 2
+    const promptFont = Math.max(20, Math.round(footerH * 0.34))
+    ctx.font = `italic 900 ${promptFont}px "Arial Black", Impact, system-ui, sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    if (readyState.countdownDigit !== null) {
+      ctx.fillStyle = GOLD
+      ctx.shadowColor = GOLD
+      ctx.shadowBlur = 18
+      ctx.fillText(`STARTING IN ${readyState.countdownDigit}…`, cx, footerTop + footerH * 0.42)
+      ctx.font = `italic 900 ${Math.round(stageH * 0.56)}px "Arial Black", Impact, system-ui, sans-serif`
+      ctx.fillStyle = GOLD
+      ctx.fillText(String(readyState.countdownDigit), cx, stageY + stageH * 0.52)
+      ctx.shadowBlur = 0
+    } else {
+      const p1Ready = readyState.lanes.P1.latched
+      const p2Ready = readyState.lanes.P2.latched
+      const msg = solo
+        ? p1Ready
+          ? '✓ READY!'
+          : '✋ RAISE YOUR HAND TO START COUNTDOWN!'
+        : p1Ready && !p2Ready
+          ? 'P1 READY ✓  ·  ✋ P2 RAISE HAND TO START!'
+          : !p1Ready && p2Ready
+            ? '✋ P1 RAISE HAND TO START!  ·  P2 READY ✓'
+            : '✋ BOTH PLAYERS: RAISE HAND TO START COUNTDOWN!'
+      ctx.fillStyle = GOLD
+      ctx.fillText(msg, cx, footerTop + footerH * 0.4)
+    }
+
+    const barW = cw - pad * 2
+    const barH = Math.max(12, Math.round(footerH * 0.16))
+    const barY = footerTop + footerH * 0.74
+    ctx.fillStyle = '#1e293b'
+    ctx.beginPath()
+    ctx.roundRect(x0 + pad, barY, barW, barH, barH / 2)
+    ctx.fill()
+    ctx.fillStyle = readyState.countdownDigit !== null ? GOLD : P1
+    ctx.beginPath()
+    ctx.roundRect(x0 + pad, barY, barW * (readyState.countdownDigit !== null ? 1 : combinedPct), barH, barH / 2)
+    ctx.fill()
+  } else {
+    const barW = cw - pad * 2
+    const barH = Math.max(10, Math.round(footerH * 0.14))
+    const barY = footerTop + footerH * 0.55
+    ctx.fillStyle = '#1e293b'
+    ctx.beginPath()
+    ctx.roundRect(x0 + pad, barY, barW, barH, barH / 2)
+    ctx.fill()
+    ctx.fillStyle = P1
+    ctx.beginPath()
+    ctx.roundRect(x0 + pad, barY, barW * prog, barH, barH / 2)
+    ctx.fill()
+  }
   ctx.restore()
 }
 

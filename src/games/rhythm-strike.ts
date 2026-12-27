@@ -239,7 +239,8 @@ export const rhythmStrikeGame: Game<RhythmState, GameInput, RhythmConfig, Rhythm
     for (const lane of LANES) {
       const ls = lanes[lane]
       const cal = prev.config.calibrations[lane]
-      const laneOk = (x: number) => (lane === 'P1' ? x < cal.frameW * 0.5 : x > cal.frameW * 0.5)
+      const wideSolo = lane === 'P1' && Math.abs(cal.neutralHipX - cal.frameW * 0.5) < cal.frameW * 0.1
+      const laneOk = (x: number) => (wideSolo ? true : lane === 'P1' ? x < cal.frameW * 0.5 : x > cal.frameW * 0.5)
 
       for (const fr of frames) {
         const pf = fr.players[lane]
@@ -368,11 +369,13 @@ export const rhythmStrikeGame: Game<RhythmState, GameInput, RhythmConfig, Rhythm
       coopSettledIdx += 1
     }
 
-    // Check end of chart (all 48 cues settled for both lanes)
+    // Check end of chart (all 48 cues settled for both lanes) OR circuit time limit
+    const timeUp = prev.config.timeLimitMs !== undefined && timeMs >= prev.config.timeLimitMs
     const allDone =
-      prev.chart.length > 0 &&
-      Object.keys(lanes.P1.settled).length >= prev.chart.length &&
-      Object.keys(lanes.P2.settled).length >= prev.chart.length
+      timeUp ||
+      (prev.chart.length > 0 &&
+        Object.keys(lanes.P1.settled).length >= prev.chart.length &&
+        Object.keys(lanes.P2.settled).length >= prev.chart.length)
 
     let result: Result | undefined
     if (allDone) {
