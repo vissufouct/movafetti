@@ -72,6 +72,7 @@ import { skyJuggleGame, validateJugglePractice } from '../games/sky-juggle'
 import { poseMemoryGame, validateMemoryPractice } from '../games/pose-memory'
 import { jumpTugGame, validateTugPractice } from '../games/jump-tug'
 import { drawGameIntro, drawGamePreview, INTRO_DURATION_MS } from '../render/intro'
+import { launchWinnerConfetti } from '../render/confetti'
 import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
 import { MediaPipePoseProvider } from '../providers/mediapipe'
 import { buildSyntheticPose, SyntheticPoseProvider, SYNTH_H, SYNTH_W, type SyntheticAction } from '../providers/synthetic'
@@ -225,6 +226,7 @@ export class MotionPartyApp {
   private hoverPreviewRaf: number | null = null
   private hoverPreviewCanvas: HTMLCanvasElement | null = null
   private hoverPopover: HTMLElement | null = null
+  private stopConfetti: (() => void) | null = null
 
   constructor(root: HTMLElement) {
     this.root = root
@@ -1609,6 +1611,8 @@ export class MotionPartyApp {
 
   private renderUI() {
     this.stopHoverPreview()
+    this.stopConfetti?.()
+    this.stopConfetti = null
     this.uiLayer.innerHTML = ''
     this.uiLayer.style.pointerEvents =
       this.screen === 'play' ||
@@ -2934,6 +2938,10 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="online-leave"]')?.addEventListener('click', () => this.leaveOnlineRoom())
     wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
     this.uiLayer.append(wrap)
+    if (res.winner === 'P1' || res.winner === 'P2' || res.winner === 'team-success') {
+      const target = res.winner === 'P1' ? 'left' : res.winner === 'P2' ? 'right' : 'both'
+      this.stopConfetti = launchWinnerConfetti(this.root, target, this.settings.reducedMotion)
+    }
   }
 
   private renderCircuitDone() {
@@ -2998,6 +3006,7 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="online-leave"]')?.addEventListener('click', () => this.leaveOnlineRoom())
     wrap.querySelector('[data-act="end"]')?.addEventListener('click', () => this.endSession())
     this.uiLayer.append(wrap)
+    this.stopConfetti = launchWinnerConfetti(this.root, 'both', this.settings.reducedMotion)
   }
 
   private renderHowToPlay() {
@@ -3786,6 +3795,8 @@ export class MotionPartyApp {
   }
 
   dispose() {
+    this.stopConfetti?.()
+    this.stopConfetti = null
     this.onlinePeer?.close()
     this.clearCircuitAutoNext()
     if (this.rafId !== null) cancelAnimationFrame(this.rafId)
