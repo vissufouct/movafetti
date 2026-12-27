@@ -1,4 +1,4 @@
-name: Deploy Motion Party to GitHub Pages
+name: Deploy MOVAFETTI to GitHub Pages
 
 on:
   push:
