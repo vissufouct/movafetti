@@ -1684,7 +1684,8 @@ export class MotionPartyApp {
         <div class="hero">
           <div>
             <h1 class="display-title">${UI.appName}</h1>
-            <p>${UI.tagline}</p>
+            <p style="font-weight:800;color:var(--text);margin:4px 0 2px;">${UI.tagline}</p>
+            <p style="margin:0;">${UI.subtitle}</p>
           </div>
           <div class="nav-actions">
             <div class="seg-group" role="group" aria-label="Number of players">

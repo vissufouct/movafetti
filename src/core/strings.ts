@@ -149,8 +149,9 @@ export const GAMES: Record<GameId, GameMeta> = {
 }
 
 export const UI = {
-  appName: 'Motion Party',
-  tagline: 'Two players, one camera. Everything stays on your device.',
+  appName: 'MOVAFETTI',
+  tagline: 'Move more. Have more fun.',
+  subtitle: 'Camera-powered party games for you and your friends.',
   privacyNotice:
     'Camera video and pose tracking run locally in your browser. No video, pose data, or personal information is recorded or sent over the network.',
   safetyNotice:
