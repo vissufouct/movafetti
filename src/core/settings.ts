@@ -2,6 +2,60 @@ import type { Difficulty } from './types'
 
 export type PoseModelVariant = 'lite' | 'full'
 export type ProviderMode = 'full-frame' | 'split-crop'
+export type CameraProfile = 'small-room' | 'full-room' | 'fast-device'
+
+export type CameraProfileMeta = {
+  id: CameraProfile
+  label: string
+  shortDesc: string
+  badge: string
+  smallRoom: boolean
+  modelVariant: PoseModelVariant
+  dynamicRoi: boolean
+}
+
+/**
+ * Simple everyday camera profiles (R3 = Small Room is the default).
+ * Every profile uses One-Euro Adaptive smoothing, Anti-Teleport, and tuned Auto-Scale.
+ */
+export const CAMERA_PROFILES: readonly CameraProfileMeta[] = [
+  {
+    id: 'small-room',
+    label: 'Small Room',
+    shortDesc: 'Close to screen (1–2 m) · Works even if legs are cut off',
+    badge: 'Recommended',
+    smallRoom: true,
+    modelVariant: 'full',
+    dynamicRoi: false,
+  },
+  {
+    id: 'full-room',
+    label: 'Full Room',
+    shortDesc: 'Plenty of space (2–3 m) · Full head-to-toe tracking',
+    badge: 'Wide Space',
+    smallRoom: false,
+    modelVariant: 'full',
+    dynamicRoi: true,
+  },
+  {
+    id: 'fast-device',
+    label: 'Older / Slower Device',
+    shortDesc: 'Lighter mode for phones or older laptops',
+    badge: 'Fastest',
+    smallRoom: true,
+    modelVariant: 'lite',
+    dynamicRoi: false,
+  },
+]
+
+export function profileToSettingsPatch(profile: CameraProfile): Partial<Settings> {
+  const meta = CAMERA_PROFILES.find((p) => p.id === profile) ?? CAMERA_PROFILES[0]
+  return {
+    cameraProfile: meta.id,
+    smallRoom: meta.smallRoom,
+    modelVariant: meta.modelVariant,
+  }
+}
 
 export type Settings = {
   difficulty: Difficulty
@@ -15,7 +69,9 @@ export type Settings = {
   timingOffsetMs: number
   /** Developer diagnostic overlay (FPS, pose age, dropped samples, pause reasons). */
   diagnostics: boolean
-  /** Small Room Mode: calibrate & play using head-to-hips when ankles don't fit in frame. */
+  /** Simple everyday camera profile (defaults to R3 winning stack: 'small-room'). */
+  cameraProfile: CameraProfile
+  /** Small Room Mode: calibrate & play using head-to-hips + lower-body inference. */
   smallRoom: boolean
   /** Tall Frame (4:3): request uncropped 4:3 vertical FOV for ~25% more headroom & legroom. */
   tallFrame: boolean
@@ -33,7 +89,8 @@ export const DEFAULT_SETTINGS: Settings = {
   muted: false,
   timingOffsetMs: 0,
   diagnostics: false,
-  smallRoom: false,
+  cameraProfile: 'small-room',
+  smallRoom: true,
   tallFrame: false,
   modelVariant: 'full',
   providerMode: 'full-frame',
@@ -48,6 +105,10 @@ function clampSettings(raw: Partial<Settings>): Settings {
       : DEFAULT_SETTINGS.difficulty
   const num = (v: unknown, def: number, lo: number, hi: number) =>
     typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def
+  const cameraProfile: CameraProfile =
+    raw.cameraProfile === 'full-room' || raw.cameraProfile === 'fast-device' || raw.cameraProfile === 'small-room'
+      ? raw.cameraProfile
+      : DEFAULT_SETTINGS.cameraProfile
   return {
     difficulty,
     lowImpact: Boolean(raw.lowImpact ?? DEFAULT_SETTINGS.lowImpact),
@@ -58,6 +119,7 @@ function clampSettings(raw: Partial<Settings>): Settings {
     muted: Boolean(raw.muted ?? DEFAULT_SETTINGS.muted),
     timingOffsetMs: Math.round(num(raw.timingOffsetMs, DEFAULT_SETTINGS.timingOffsetMs, -200, 200)),
     diagnostics: Boolean(raw.diagnostics ?? DEFAULT_SETTINGS.diagnostics),
+    cameraProfile,
     smallRoom: Boolean(raw.smallRoom ?? DEFAULT_SETTINGS.smallRoom),
     tallFrame: Boolean(raw.tallFrame ?? DEFAULT_SETTINGS.tallFrame),
     modelVariant: raw.modelVariant === 'lite' ? 'lite' : 'full',

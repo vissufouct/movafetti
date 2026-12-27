@@ -4,6 +4,8 @@ import { describe, reflect, similarity } from '../src/core/similarity'
 import { LaneTracker } from '../src/core/lanes'
 import { TrackFilter } from '../src/core/filter'
 import { Calibrator, toLocal } from '../src/core/calibration'
+import { inferLowerBody } from '../src/core/lower-body-infer'
+import { analyzeWorldDepthAndTilt, AntiTeleportGuard, OneEuroTrackFilter } from '../src/core/accuracy-lab'
 import { ReadinessController } from '../src/core/readiness'
 import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
 import { toDisplayPose } from '../src/core/landmarks'
@@ -271,6 +273,35 @@ suite('Small Room Mode calibration', () => {
     expect(res).not.toBeNull()
     expect(res!.H).toBeGreaterThan(250)
     expect(res!.F).toBeGreaterThan(res!.neutralHipY)
+
+    // Test Lower-Body Inference when knees & ankles are clipped off-screen
+    const makeClipped = (hipDy: number, shDy = hipDy): PlayerFrame => {
+      const f = mkUpperFrame('relaxed', t)
+      t += 33
+      const j = { ...f.j }
+      j.lHip = { ...j.lHip, y: res!.neutralHipY + hipDy }
+      j.rHip = { ...j.rHip, y: res!.neutralHipY + hipDy }
+      j.lShoulder = { ...j.lShoulder, y: res!.neutralHipY - res!.limbs.torso + shDy }
+      j.rShoulder = { ...j.rShoulder, y: res!.neutralHipY - res!.limbs.torso + shDy }
+      j.lKnee = { x: j.lHip.x, y: SYNTH_H + 40, ok: false }
+      j.rKnee = { x: j.rHip.x, y: SYNTH_H + 40, ok: false }
+      j.lAnkle = { x: j.lHip.x, y: SYNTH_H + 100, ok: false }
+      j.rAnkle = { x: j.rHip.x, y: SYNTH_H + 100, ok: false }
+      return { ...f, j, display: { ...j } }
+    }
+
+    const squatRes = inferLowerBody(makeClipped(res!.H * 0.12), res!, SYNTH_W, SYNTH_H)
+    expect(squatRes.state.posture).toBe('squat')
+    expect(squatRes.state.inferredJoints).toEqual(['lKnee', 'lAnkle', 'rKnee', 'rAnkle'])
+    expect(squatRes.frame.j.lKnee.ok).toBe(true)
+    expect(squatRes.frame.j.lAnkle.ok).toBe(true)
+
+    const jumpRes = inferLowerBody(makeClipped(-res!.H * 0.08), res!, SYNTH_W, SYNTH_H)
+    expect(jumpRes.state.posture).toBe('jump')
+    expect(jumpRes.frame.j.lAnkle.y).toBeLessThan(res!.F)
+
+    const bowRes = inferLowerBody(makeClipped(0, res!.H * 0.15), res!, SYNTH_W, SYNTH_H)
+    expect(bowRes.state.posture).toBe('bow')
   })
 })
 
@@ -295,5 +326,38 @@ suite('Pure Solo HighScoreStore', () => {
     const p3 = store.record('punch-lines', 1)
     expect(p3.isNewBest).toBe(true)
     expect(p3.best).toBe(1)
+  })
+})
+
+suite('Accuracy Lab engines ($0 local)', () => {
+  it('OneEuroTrackFilter smooths stationary jitter and AntiTeleportGuard blocks single-frame spikes', () => {
+    const cal = makeTestCalibration('P1', 1)
+    const oe = new OneEuroTrackFilter('P1')
+    const guard = new AntiTeleportGuard()
+    const basePose = buildSyntheticPose('P1', { action: 'relaxed', scale: 1, confidence: 0.95 })!
+
+    const f1 = oe.update({ lane: 'P1', valid: true, joints: basePose }, 100)
+    const c1 = guard.apply(f1, cal, 100)
+    expect(c1.valid).toBe(true)
+
+    // Inject a 260 px single-frame teleport on lWrist -> should be blocked
+    const glitchPose = { ...basePose, lWrist: { ...basePose.lWrist, x: basePose.lWrist.x + 260 } }
+    const f2 = oe.update({ lane: 'P1', valid: true, joints: glitchPose }, 133)
+    const c2 = guard.apply(f2, cal, 133)
+    expect(guard.glitchesBlocked).toBeGreaterThanOrEqual(1)
+    expect(Math.abs(c2.j.lWrist.x - c1.j.lWrist.x)).toBeLessThan(150)
+
+    // 3D world depth & tilt analysis
+    const world = Array.from({ length: 25 }, () => ({ x: 0, y: 0, z: 0, visibility: 1 }))
+    world[11] = { x: -0.2, y: -0.4, z: 0.05, visibility: 1 } // lShoulder
+    world[12] = { x: 0.2, y: -0.4, z: 0.05, visibility: 1 } // rShoulder
+    world[15] = { x: -0.2, y: -0.4, z: -0.42, visibility: 1 } // lWrist punched forward toward camera
+    world[23] = { x: -0.1, y: 0.1, z: -0.08, visibility: 1 } // lHip
+    world[24] = { x: 0.1, y: 0.1, z: -0.08, visibility: 1 } // rHip
+    const dt = analyzeWorldDepthAndTilt(world)
+    expect(dt.hasWorld).toBe(true)
+    expect(dt.zPunchPct).toBe(100)
+    expect(dt.pitchDeg).toBeGreaterThan(5)
+    expect(dt.verticalComp).toBeGreaterThan(1)
   })
 })

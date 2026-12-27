@@ -1,10 +1,12 @@
 import { AudioEngine } from '../audio/engine'
+import { AntiTeleportGuard, AutoScaleAdapter, computeDynamicRoi, OneEuroTrackFilter } from '../core/accuracy-lab'
 import { Calibrator, DriftMonitor, type Calibration, type CalPrompt } from '../core/calibration'
 import { clock } from '../core/clock'
 import { ENGINE_TUNING, MatchEngine, type PauseReason } from '../core/engine'
 import { TrackFilter } from '../core/filter'
 import { toDisplayPose } from '../core/landmarks'
 import { LaneTracker } from '../core/lanes'
+import { inferLowerBody } from '../core/lower-body-infer'
 import { ReadinessController, type ReadyState } from '../core/readiness'
 import { makeRng, newSeed, shuffle } from '../core/rng'
 import {
@@ -32,7 +34,7 @@ import {
   type TournamentState,
 } from '../core/tournament'
 import { SoloCpuPartner } from '../core/cpu'
-import { SettingsStore, type Settings } from '../core/settings'
+import { CAMERA_PROFILES, profileToSettingsPatch, SettingsStore, type CameraProfile, type Settings } from '../core/settings'
 import { GAMES, UI } from '../core/strings'
 import {
   DIFFICULTIES,
@@ -131,10 +133,15 @@ export class MotionPartyApp {
   private audio = new AudioEngine()
   private camera = new CameraManager()
   private provider: PoseProvider | null = null
+  private providerModelVariant: 'full' | 'lite' | null = null
   private synthetic: SyntheticPoseProvider | null = null
 
   private laneTracker = new LaneTracker()
-  private filters: Record<Lane, TrackFilter> = { P1: new TrackFilter('P1'), P2: new TrackFilter('P2') }
+  private filters: Record<Lane, OneEuroTrackFilter> = { P1: new OneEuroTrackFilter('P1'), P2: new OneEuroTrackFilter('P2') }
+  private antiTeleport: Record<Lane, AntiTeleportGuard> = { P1: new AntiTeleportGuard(), P2: new AntiTeleportGuard() }
+  private autoScale: Record<Lane, AutoScaleAdapter> = { P1: new AutoScaleAdapter(), P2: new AutoScaleAdapter() }
+  private activeRoi: { x: number; y: number; w: number; h: number } | null = null
+  private roiEmptyStreak = 0
   private calibrators: Record<Lane, Calibrator> = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
   private calibrations: Partial<Record<Lane, Calibration>> = {}
   /** Per-player calibration cache for Tournament / 3+ players (cleared on End Session / New Tournament). */
@@ -452,8 +459,17 @@ export class MotionPartyApp {
 
     await this.ensureLiveProvider()
     this.renderTopStrip()
-    // Hands-free: once camera permission is granted during a game flow, advance directly!
-    if (this.screen === 'setup' && this.camera.isActive && this.provider?.status().ready && this.prevScreen !== 'home') {
+    // Stay on Camera Setup when switching devices or returning from Calibration;
+    // only auto-advance to calibration on the initial hands-free Enable Camera click from a game flow.
+    if (
+      !deviceId &&
+      this.screen === 'setup' &&
+      this.camera.isActive &&
+      this.provider?.status().ready &&
+      this.prevScreen !== 'home' &&
+      this.prevScreen !== 'calibrate' &&
+      this.prevScreen !== 'settings'
+    ) {
       if (this.hasCalibrations) {
         this.enterReady()
       } else {
@@ -466,9 +482,17 @@ export class MotionPartyApp {
 
   private async ensureLiveProvider() {
     const wantKind = this.settings.providerMode === 'split-crop' ? 'mediapipe-split' : 'mediapipe-full'
-    if (this.provider && this.provider.kind === wantKind && this.provider.status().ready) return
+    if (
+      this.provider &&
+      this.provider.kind === wantKind &&
+      this.providerModelVariant === this.settings.modelVariant &&
+      this.provider.status().ready
+    ) {
+      return
+    }
     this.provider?.dispose()
     this.provider = null
+    this.providerModelVariant = null
     this.loadingModel = true
     this.providerError = null
     this.renderUI()
@@ -479,6 +503,7 @@ export class MotionPartyApp {
       })
       await mp.init()
       this.provider = mp
+      this.providerModelVariant = this.settings.modelVariant
     } catch (err) {
       this.providerError = err instanceof Error ? err.message : 'Failed to load local pose model.'
     } finally {
@@ -539,6 +564,12 @@ export class MotionPartyApp {
     this.laneTracker.reset()
     this.filters.P1.reset()
     this.filters.P2.reset()
+    this.antiTeleport.P1.reset()
+    this.antiTeleport.P2.reset()
+    this.autoScale.P1.reset()
+    this.autoScale.P2.reset()
+    this.activeRoi = null
+    if (this.provider instanceof MediaPipePoseProvider) this.provider.setDynamicRoi(null)
     this.renderUI()
   }
 
@@ -553,6 +584,9 @@ export class MotionPartyApp {
   }
 
   private go(next: ScreenId) {
+    if (this.screen === 'calibrate' && next !== 'calibrate') {
+      this.audio.stopSpeaking()
+    }
     this.clearCircuitAutoNext()
     if (next !== 'settings' && next !== 'how-to-play') this.prevScreen = this.screen
     this.screen = next
@@ -605,6 +639,12 @@ export class MotionPartyApp {
     this.laneTracker.reset()
     this.filters.P1.reset()
     this.filters.P2.reset()
+    this.antiTeleport.P1.reset()
+    this.antiTeleport.P2.reset()
+    this.autoScale.P1.reset()
+    this.autoScale.P2.reset()
+    this.activeRoi = null
+    if (this.provider instanceof MediaPipePoseProvider) this.provider.setDynamicRoi(null)
     this.renderUI()
   }
 
@@ -647,6 +687,7 @@ export class MotionPartyApp {
    *   earlier so each new player is calibrated ONCE the first time they are called!
    */
   private startCalibration(forceAll = false) {
+    this.audio.ensure()
     this.driftWarning = false
     this.calibrators = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
     this.calLastPhase = 'relaxed'
@@ -659,8 +700,8 @@ export class MotionPartyApp {
       if (forceAll) delete this.calibrations[myLane]
       this.calQueue = [myLane]
       this.calStage = 'calibrating'
-      this.audio.speak(`${this.playerNameForLane(myLane)}, stand relaxed to calibrate.`)
       this.go('calibrate')
+      this.audio.speak(`${this.playerNameForLane(myLane)}, stand relaxed to calibrate.`)
       return
     }
 
@@ -668,8 +709,8 @@ export class MotionPartyApp {
       if (forceAll) this.calibrations = {}
       this.calQueue = ['P1']
       this.calStage = 'calibrating'
-      this.audio.speak('Player 1, stand relaxed to calibrate.')
       this.go('calibrate')
+      this.audio.speak('Player 1, stand relaxed to calibrate.')
       return
     }
 
@@ -692,22 +733,22 @@ export class MotionPartyApp {
       }
       if (q.length === 0) {
         // Both tournament players already calibrated earlier -> skip straight to arena!
-        this.audio.speak('Both players calibrated. Hand up to start!')
         this.enterReady()
+        this.audio.speak('Both players calibrated. Hand up to start!')
         return
       }
       this.calQueue = q
       this.calStage = 'calibrating'
-      this.audio.speak(`${this.playerNameForLane(q[0])}, stand relaxed to calibrate.`)
       this.go('calibrate')
+      this.audio.speak(`${this.playerNameForLane(q[0])}, stand relaxed to calibrate.`)
       return
     }
 
     this.calibrations = {}
     this.calQueue = ['P1', 'P2']
     this.calStage = 'calibrating'
-    this.audio.speak(`${this.playerNameForLane('P1')}, stand relaxed to calibrate.`)
     this.go('calibrate')
+    this.audio.speak(`${this.playerNameForLane('P1')}, stand relaxed to calibrate.`)
   }
 
   private enterPracticeOrReady() {
@@ -897,6 +938,12 @@ export class MotionPartyApp {
     }
     this.filters.P1.reset()
     this.filters.P2.reset()
+    this.antiTeleport.P1.reset()
+    this.antiTeleport.P2.reset()
+    this.autoScale.P1.reset()
+    this.autoScale.P2.reset()
+    this.activeRoi = null
+    if (this.provider instanceof MediaPipePoseProvider) this.provider.setDynamicRoi(null)
     this.engine.requestResume(requireTrackingFirst)
     this.confirmAction = null
     this.renderUI()
@@ -1039,7 +1086,18 @@ export class MotionPartyApp {
       }
       const remoteFresh =
         this.onlineRemoteTrack && now - this.onlineRemoteTrackAtMs <= 450 ? this.onlineRemoteTrack : null
-      const localFiltered = this.filters[localLane].update(localTrack ?? undefined, raw.captureMs)
+      let localFiltered = this.filters[localLane].update(localTrack ?? undefined, raw.captureMs)
+      if (!this.synthetic && this.screen !== 'calibrate') {
+        const cal = this.calibrations[localLane]
+        if (cal) {
+          localFiltered = this.antiTeleport[localLane].apply(localFiltered, cal, raw.captureMs)
+          const adapted = this.autoScale[localLane].update(localFiltered, cal, this.settings.smallRoom, raw.captureMs)
+          this.calibrations[localLane] = adapted
+          if (this.settings.smallRoom) {
+            localFiltered = inferLowerBody(localFiltered, adapted, raw.width, raw.height).frame
+          }
+        }
+      }
       const remoteFiltered = this.filters[remoteLane].update(remoteFresh ?? undefined, raw.captureMs)
       const players: Record<Lane, typeof localFiltered> =
         localLane === 'P1' ? { P1: localFiltered, P2: remoteFiltered } : { P1: remoteFiltered, P2: localFiltered }
@@ -1051,12 +1109,51 @@ export class MotionPartyApp {
     }
 
     const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, this.isSolo)
-    const p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
-    const p2 = this.isPureSolo
+    let p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
+    let p2 = this.isPureSolo
       ? null
       : this.isSolo
         ? this.cpuPartner.sample(this.selectedGame, this.engine?.state ?? null, raw.captureMs, this.effectiveDifficulty)
         : this.filters.P2.update(tracks.P2, raw.captureMs)
+
+    // R3 Winning Pipeline: Anti-Teleport + tuned Auto-Scale + Small Room Lower-Body Inference + conditional Far-Room ROI
+    if (!this.synthetic && this.screen !== 'calibrate') {
+      if (this.calibrations.P1) {
+        p1 = this.antiTeleport.P1.apply(p1, this.calibrations.P1, raw.captureMs)
+        const c1 = this.autoScale.P1.update(p1, this.calibrations.P1, this.settings.smallRoom, raw.captureMs)
+        this.calibrations.P1 = c1
+        if (this.settings.smallRoom) {
+          p1 = inferLowerBody(p1, c1, raw.width, raw.height).frame
+        }
+      }
+      if (p2 && !this.isSolo && this.calibrations.P2) {
+        p2 = this.antiTeleport.P2.apply(p2, this.calibrations.P2, raw.captureMs)
+        const c2 = this.autoScale.P2.update(p2, this.calibrations.P2, this.settings.smallRoom, raw.captureMs)
+        this.calibrations.P2 = c2
+        if (this.settings.smallRoom) {
+          p2 = inferLowerBody(p2, c2, raw.width, raw.height).frame
+        }
+      }
+      if (this.provider instanceof MediaPipePoseProvider) {
+        if (this.settings.cameraProfile === 'full-room' && this.isSolo) {
+          if (raw.poses.length === 0) {
+            this.roiEmptyStreak += 1
+            if (this.roiEmptyStreak >= 3) {
+              this.activeRoi = null
+              this.provider.setDynamicRoi(null)
+            }
+          } else {
+            this.roiEmptyStreak = 0
+            this.activeRoi = computeDynamicRoi(p1, raw.width, raw.height, this.activeRoi)
+            this.provider.setDynamicRoi(this.activeRoi)
+          }
+        } else if (this.activeRoi) {
+          this.activeRoi = null
+          this.provider.setDynamicRoi(null)
+        }
+      }
+    }
+
     this.lastFrame = { t: raw.captureMs, frameW: raw.width, frameH: raw.height, players: { P1: p1, P2: p2 } }
 
     if (this.screen === 'play' && this.engine) {
@@ -2489,21 +2586,41 @@ export class MotionPartyApp {
     })
   }
 
+  private async applyCameraProfile(profile: CameraProfile) {
+    const prevModel = this.settings.modelVariant
+    const patch = profileToSettingsPatch(profile)
+    this.settingsStore.update(patch)
+    this.activeRoi = null
+    if (this.provider instanceof MediaPipePoseProvider) this.provider.setDynamicRoi(null)
+    if (this.camera.isActive && patch.modelVariant && patch.modelVariant !== prevModel && !this.synthetic) {
+      await this.ensureLiveProvider()
+    }
+    this.renderUI()
+  }
+
   private renderSetup() {
     const camReady = (this.camera.isActive || Boolean(this.synthetic)) && Boolean(this.provider?.status().ready)
+    const activeProfile = this.settings.cameraProfile
+    const profileMeta = CAMERA_PROFILES.find((p) => p.id === activeProfile) ?? CAMERA_PROFILES[0]
+    const profileIcons: Record<CameraProfile, string> = {
+      'small-room': '🏠',
+      'full-room': '🏟️',
+      'fast-device': '⚡',
+    }
     const overlay = document.createElement('div')
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
       <div></div>
       ${
         !camReady
-          ? `<div class="stage-card">
-              <h2 class="display-title" style="margin:0 0 8px;">Camera Setup</h2>
-              <p style="margin:0 0 10px;color:var(--muted);">${UI.privacyNotice}</p>
-              <p style="margin:0 0 14px;font-size:14px;"><strong>Safety:</strong> ${UI.safetyNotice}</p>
+          ? `<div class="stage-card" style="max-width:640px;">
+              <h2 class="display-title" style="margin:0 0 6px;">Camera Setup</h2>
+              <p style="margin:0 0 16px;color:var(--muted);font-size:14px;">
+                100% private on your device — no video is ever recorded or sent.
+              </p>
               ${
                 this.cameraError
-                  ? `<div class="panel" role="alert" style="border-color:var(--danger);background:rgba(255,51,85,0.12);">
+                  ? `<div class="panel" role="alert" style="border-color:var(--danger);background:rgba(255,51,85,0.12);margin-bottom:12px;">
                       <strong>${this.cameraError.message}</strong><br/>
                       <span style="color:var(--muted);">${this.cameraError.hint}</span>
                     </div>`
@@ -2511,34 +2628,41 @@ export class MotionPartyApp {
               }
               ${
                 this.providerError
-                  ? `<div class="panel" role="alert" style="border-color:var(--danger);">
+                  ? `<div class="panel" role="alert" style="border-color:var(--danger);margin-bottom:12px;">
                       <strong>Pose model failed to load:</strong> ${this.providerError}
                     </div>`
                   : ''
               }
-              <div class="row" style="margin-bottom:12px;flex-wrap:wrap;gap:12px;">
-                <label class="toggle-label">
-                  <input type="checkbox" data-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
-                  Small Room Mode (head to hips)
-                </label>
-                <label class="toggle-label">
-                  <input type="checkbox" data-toggle="tallFrame" ${this.settings.tallFrame ? 'checked' : ''} />
-                  Tall Frame (4:3 · +25% height)
-                </label>
-                <label class="toggle-label">
-                  <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
-                  Low Impact (no jumps or kicks)
-                </label>
+              <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">
+                Choose your space
               </div>
-              <div class="row">
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:18px;">
+                ${CAMERA_PROFILES.map((p) => {
+                  const selected = p.id === activeProfile
+                  return `
+                    <button
+                      type="button"
+                      data-profile="${p.id}"
+                      aria-pressed="${selected}"
+                      style="text-align:left;padding:12px 14px;border-radius:14px;cursor:pointer;border:2px solid ${selected ? 'var(--p1)' : 'rgba(148,163,184,0.28)'};background:${selected ? 'rgba(34,229,255,0.12)' : 'rgba(15,23,42,0.75)'};color:#f8fafc;display:flex;flex-direction:column;gap:4px;"
+                    >
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                        <strong style="font-size:15px;">${profileIcons[p.id]} ${p.label}</strong>
+                        ${selected ? `<span style="font-size:11px;font-weight:900;color:var(--p1);">ACTIVE</span>` : `<span style="font-size:10px;font-weight:700;color:var(--muted);">${p.badge}</span>`}
+                      </div>
+                      <span style="font-size:12px;color:#cbd5e1;line-height:1.35;">${p.shortDesc}</span>
+                    </button>
+                  `
+                }).join('')}
+              </div>
+              <div class="row" style="gap:10px;">
                 <button class="btn btn-primary" data-autofocus data-act="enable-cam" ${this.loadingModel ? 'disabled' : ''}>
-                  ${this.loadingModel ? 'Loading local pose model…' : this.cameraError ? 'Retry Camera' : 'Enable Camera'}
+                  ${this.loadingModel ? 'Getting camera ready…' : this.cameraError ? 'Retry Camera' : 'Enable Camera'}
                 </button>
-                <button class="btn" data-act="how">How to Play</button>
                 <button class="btn" data-act="back">Back</button>
                 ${
                   __TEST_MODE_ALLOWED__
-                    ? `<button class="btn" data-act="synth" style="border-color:#fbbf24;color:#fef3c7;">Dev: Synthetic Test Mode</button>`
+                    ? `<button class="btn" data-act="synth" style="border-color:#fbbf24;color:#fef3c7;margin-left:auto;">Dev: Synthetic Test Mode</button>`
                     : ''
                 }
               </div>
@@ -2546,27 +2670,21 @@ export class MotionPartyApp {
           : `<div></div>`
       }
       ${this.buildZoomRailHtml()}
-      <div class="stage-bottom-bar">
+      <div class="stage-bottom-bar" style="gap:10px;">
+        <div class="seg-group" aria-label="Room profile">
+          ${CAMERA_PROFILES.map(
+            (p) =>
+              `<button class="seg-btn" style="min-height:36px;padding:4px 12px;font-size:13px;" data-profile="${p.id}" aria-pressed="${p.id === activeProfile}">${profileIcons[p.id]} ${p.label}</button>`,
+          ).join('')}
+        </div>
         ${
           this.cameraDevices.length > 1
-            ? `<label>Camera <select data-act="cam-select">${this.cameraDevices
+            ? `<select data-act="cam-select" aria-label="Camera" style="min-height:36px;padding:4px 10px;border-radius:10px;background:#0f172a;color:#f8fafc;border:1px solid rgba(148,163,184,0.35);">${this.cameraDevices
                 .map((d) => `<option value="${d.deviceId}" ${d.deviceId === this.camera.deviceId ? 'selected' : ''}>${d.label}</option>`)
-                .join('')}</select></label>`
+                .join('')}</select>`
             : ''
         }
-        <label class="toggle-label" style="font-size:13px;">
-          <input type="checkbox" data-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
-          Small Room
-        </label>
-        <label class="toggle-label" style="font-size:13px;">
-          <input type="checkbox" data-toggle="tallFrame" ${this.settings.tallFrame ? 'checked' : ''} />
-          Tall 4:3
-        </label>
-        <span style="font-size:13px;color:var(--muted);">${
-          this.settings.smallRoom
-            ? 'Small Room: fit head & hips in frame (ankles optional).'
-            : 'Stand on the P1 (left) and P2 (right) marks so head & ankles fit.'
-        }</span>
+        <span style="font-size:13px;color:var(--muted);">${profileMeta.shortDesc}</span>
         ${camReady ? `<button class="btn btn-primary" data-autofocus data-act="go-cal">Start Calibration</button>` : ''}
         <button class="btn" data-act="back">Back</button>
       </div>
@@ -2575,24 +2693,13 @@ export class MotionPartyApp {
     overlay.querySelector('[data-act="enable-cam"]')?.addEventListener('click', () => void this.startLiveCamera())
     overlay.querySelector('[data-act="synth"]')?.addEventListener('click', () => void this.enableSyntheticTestMode())
     overlay.querySelector('[data-act="go-cal"]')?.addEventListener('click', () => this.startCalibration())
-    overlay.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
     overlay.querySelectorAll('[data-act="back"]').forEach((b) =>
       b.addEventListener('click', () => this.go(this.isOnline ? 'online-lobby' : 'choose')),
     )
-    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="lowImpact"]').forEach((el) =>
-      el.addEventListener('change', () => this.settingsStore.update({ lowImpact: el.checked })),
-    )
-    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="smallRoom"]').forEach((el) =>
-      el.addEventListener('change', () => {
-        this.settingsStore.update({ smallRoom: el.checked })
-        this.renderUI()
-      }),
-    )
-    overlay.querySelectorAll<HTMLInputElement>('[data-toggle="tallFrame"]').forEach((el) =>
-      el.addEventListener('change', () => {
-        this.settingsStore.update({ tallFrame: el.checked })
-        if (this.camera.isActive) void this.startLiveCamera(this.camera.deviceId ?? undefined)
-        else this.renderUI()
+    overlay.querySelectorAll<HTMLElement>('[data-profile]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const p = b.dataset.profile as CameraProfile
+        void this.applyCameraProfile(p)
       }),
     )
     overlay.querySelector<HTMLSelectElement>('[data-act="cam-select"]')?.addEventListener('change', (e) => {
@@ -3180,6 +3287,11 @@ export class MotionPartyApp {
       </div>
     `
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    wrap.querySelectorAll<HTMLElement>('[data-set-profile]').forEach((b) =>
+      b.addEventListener('click', () => {
+        void this.applyCameraProfile(b.dataset.setProfile as CameraProfile)
+      }),
+    )
     this.uiLayer.append(wrap)
   }
 
@@ -3194,17 +3306,28 @@ export class MotionPartyApp {
           <button class="btn btn-primary" data-autofocus data-act="back">Done</button>
         </div>
         <div class="panel">
-          <div class="row-between" style="margin-bottom:12px;">
-            <label class="toggle-label"><input type="checkbox" data-set="smallRoom" ${s.smallRoom ? 'checked' : ''} /> Small Room Mode (head to hips — no ankles needed)</label>
-            <label class="toggle-label"><input type="checkbox" data-set="tallFrame" ${s.tallFrame ? 'checked' : ''} /> Tall Frame (4:3 · +25% vertical FOV)</label>
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">
+              Camera Profile
+            </div>
+            <div class="seg-group" style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${CAMERA_PROFILES.map(
+                (p) =>
+                  `<button class="seg-btn" data-set-profile="${p.id}" aria-pressed="${p.id === s.cameraProfile}">${p.label}</button>`,
+              ).join('')}
+            </div>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
+            <label class="toggle-label"><input type="checkbox" data-set="tallFrame" ${s.tallFrame ? 'checked' : ''} /> Tall View (4:3 · extra headroom)</label>
             <label class="toggle-label"><input type="checkbox" data-set="lowImpact" ${s.lowImpact ? 'checked' : ''} /> Low Impact (no jumps/kicks)</label>
-            <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> Reduced Motion</label>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
+            <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> Reduced Motion</label>
             <label class="toggle-label"><input type="checkbox" data-set="highContrast" ${s.highContrast ? 'checked' : ''} /> High Contrast</label>
+          </div>
+          <div class="row-between" style="margin-bottom:12px;">
             <label class="toggle-label"><input type="checkbox" data-set="muted" ${s.muted ? 'checked' : ''} /> Mute All Audio</label>
+            <div></div>
           </div>
           <div style="margin-bottom:12px;">
             <label style="display:block;margin-bottom:4px;">Music Volume: <span class="tabular">${Math.round(s.musicVolume * 100)}%</span></label>
@@ -3240,6 +3363,11 @@ export class MotionPartyApp {
       </div>
     `
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    wrap.querySelectorAll<HTMLElement>('[data-set-profile]').forEach((b) =>
+      b.addEventListener('click', () => {
+        void this.applyCameraProfile(b.dataset.setProfile as CameraProfile)
+      }),
+    )
     wrap.querySelectorAll<HTMLInputElement>('[data-set]').forEach((el) =>
       el.addEventListener('change', () => {
         const key = el.dataset.set!

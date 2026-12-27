@@ -42,7 +42,7 @@ export interface Game<State, Input, Config, Event> {
 }
 
 /** One landmark as produced by a pose provider: normalised, unmirrored. */
-export type RawLandmark = { x: number; y: number; visibility?: number; presence?: number }
+export type RawLandmark = { x: number; y: number; z?: number; visibility?: number; presence?: number }
 export type RawPose = RawLandmark[]
 export type RawFrame = { captureMs: number; width: number; height: number; poses: RawPose[] }
 

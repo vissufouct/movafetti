@@ -32,9 +32,21 @@ export class MediaPipePoseProvider implements PoseProvider {
   private qualityTier: 0 | 1 | 2 | 3 = 0
   private cropCanvas: HTMLCanvasElement | null = null
   private cropCtx: CanvasRenderingContext2D | null = null
+  private dynamicRoi: { x: number; y: number; w: number; h: number } | null = null
+  private _lastWorldPoses: RawPose[] = []
 
   constructor(private readonly cfg: MediaPipeConfig) {
     this.kind = cfg.mode === 'split-crop' ? 'mediapipe-split' : 'mediapipe-full'
+  }
+
+  /** Optional normalized ROI in raw (unmirrored) video coordinates [0..1] for higher effective pixel detail. */
+  setDynamicRoi(roi: { x: number; y: number; w: number; h: number } | null) {
+    this.dynamicRoi = roi
+  }
+
+  /** Latest metric 3D worldLandmarks (in meters, hip-centered) from the same inference pass (zero extra cost). */
+  get lastWorldPoses(): RawPose[] {
+    return this._lastWorldPoses
   }
 
   async init(): Promise<void> {
@@ -126,6 +138,30 @@ export class MediaPipePoseProvider implements PoseProvider {
         if (rRight.landmarks[0]) {
           poses.push(rRight.landmarks[0].map((lm) => ({ ...lm, x: 0.5 + lm.x * 0.5 })))
         }
+      } else if (this.dynamicRoi && this.cropCanvas && this.cropCtx) {
+        // Dynamic Player ROI Crop: zoom inference onto the active player bounding box
+        const roi = this.dynamicRoi
+        const sx = Math.max(0, Math.min(w - 64, Math.round(roi.x * w)))
+        const sy = Math.max(0, Math.min(h - 64, Math.round(roi.y * h)))
+        const sw = Math.max(64, Math.min(w - sx, Math.round(roi.w * w)))
+        const sh = Math.max(64, Math.min(h - sy, Math.round(roi.h * h)))
+        const scale = Math.min(1, 640 / Math.max(sw, sh))
+        const cw = Math.max(160, Math.round(sw * scale))
+        const ch = Math.max(120, Math.round(sh * scale))
+        if (this.cropCanvas.width !== cw || this.cropCanvas.height !== ch) {
+          this.cropCanvas.width = cw
+          this.cropCanvas.height = ch
+        }
+        this.cropCtx.drawImage(video, sx, sy, sw, sh, 0, 0, cw, ch)
+        const res = this.landmarker.detectForVideo(this.cropCanvas, ts)
+        poses = res.landmarks.map((pose) =>
+          pose.map((lm) => ({
+            ...lm,
+            x: (sx + lm.x * sw) / w,
+            y: (sy + lm.y * sh) / h,
+          })),
+        )
+        this._lastWorldPoses = res.worldLandmarks ?? []
       } else if (this.qualityTier >= 3 && this.cropCanvas && this.cropCtx) {
         // Downscaled full-frame inference input when sustained slowdown triggers tier 3
         const cw = Math.max(320, Math.round(w * 0.5))
@@ -137,9 +173,11 @@ export class MediaPipePoseProvider implements PoseProvider {
         this.cropCtx.drawImage(video, 0, 0, cw, ch)
         const res = this.landmarker.detectForVideo(this.cropCanvas, ts)
         poses = res.landmarks
+        this._lastWorldPoses = res.worldLandmarks ?? []
       } else {
         const res = this.landmarker.detectForVideo(video, ts)
         poses = res.landmarks
+        this._lastWorldPoses = res.worldLandmarks ?? []
       }
 
       const dt = performance.now() - t0

@@ -47,6 +47,10 @@ export class AudioEngine {
   private bgmPlaying = false
   private bgmGameId: GameId | null = null
 
+  // SpeechSynthesis Chrome macOS reliability guard
+  private speakTimer: number | null = null
+  private lastUtterance: SpeechSynthesisUtterance | null = null
+
   ensure(): boolean {
     if (this.ctx) {
       if (this.ctx.state === 'suspended') {
@@ -173,13 +177,65 @@ export class AudioEngine {
     if (this.muted || this.sfxVol <= 0) return
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
     try {
-      window.speechSynthesis.cancel()
-      const utt = new SpeechSynthesisUtterance(text)
-      utt.rate = 1.08
-      utt.volume = Math.max(0.1, Math.min(1, this.sfxVol))
-      window.speechSynthesis.speak(utt)
+      const synth = window.speechSynthesis
+      if (this.speakTimer !== null) {
+        window.clearTimeout(this.speakTimer)
+        this.speakTimer = null
+      }
+      const needsCancel = synth.speaking || synth.pending
+      if (needsCancel) synth.cancel()
+      if (synth.paused) synth.resume()
+
+      const fire = () => {
+        this.speakTimer = null
+        try {
+          if (synth.paused) synth.resume()
+          const utt = new SpeechSynthesisUtterance(text)
+          // Explicitly pick a local on-device English voice so Chrome never picks a cloud voice blocked by offline CSP
+          const voices = synth.getVoices()
+          const localVoice =
+            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us') && v.default) ??
+            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us')) ??
+            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en')) ??
+            voices.find((v) => v.localService && v.default)
+          if (localVoice) {
+            utt.voice = localVoice
+            utt.lang = localVoice.lang
+          }
+          utt.rate = 1.06
+          utt.volume = Math.max(0.15, Math.min(1, this.sfxVol))
+          this.lastUtterance = utt
+          utt.onend = () => {
+            if (this.lastUtterance === utt) this.lastUtterance = null
+          }
+          synth.speak(utt)
+        } catch {
+          // ignore if speech synthesis unavailable
+        }
+      }
+
+      // On Chrome macOS, calling speak() synchronously right after cancel() can silently drop the utterance.
+      if (needsCancel) {
+        this.speakTimer = window.setTimeout(fire, 50)
+      } else {
+        fire()
+      }
     } catch {
       // ignore if speech synthesis unavailable
+    }
+  }
+
+  stopSpeaking() {
+    if (this.speakTimer !== null) {
+      window.clearTimeout(this.speakTimer)
+      this.speakTimer = null
+    }
+    this.lastUtterance = null
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return
+    try {
+      window.speechSynthesis.cancel()
+    } catch {
+      // ignore
     }
   }
 
