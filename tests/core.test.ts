@@ -3,9 +3,10 @@ import { angleDiff, circularMean, roundHalfUp } from '../src/core/geometry'
 import { describe, reflect, similarity } from '../src/core/similarity'
 import { LaneTracker } from '../src/core/lanes'
 import { TrackFilter } from '../src/core/filter'
-import { Calibrator, toLocal } from '../src/core/calibration'
+import { Calibrator, evaluateSpotLock, toLocal } from '../src/core/calibration'
 import { inferLowerBody } from '../src/core/lower-body-infer'
 import { analyzeWorldDepthAndTilt, AntiTeleportGuard, OneEuroTrackFilter } from '../src/core/accuracy-lab'
+import { evaluateMoveDetector, extractFeatureRow, summarizeClip } from '../src/core/rehearsal-features'
 import { ReadinessController } from '../src/core/readiness'
 import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
 import { toDisplayPose } from '../src/core/landmarks'
@@ -359,5 +360,51 @@ suite('Accuracy Lab engines ($0 local)', () => {
     expect(dt.zPunchPct).toBe(100)
     expect(dt.pitchDeg).toBeGreaterThan(5)
     expect(dt.verticalComp).toBeGreaterThan(1)
+  })
+
+  it('evaluateSpotLock detects 2P crowding, off-center shifts, and valid spacing', () => {
+    const mk = (lane: Lane, xOffset: number): PlayerFrame => {
+      const f = new TrackFilter(lane)
+      const p = buildSyntheticPose(lane, { action: 'relaxed', scale: 1, confidence: 0.95 })!
+      for (const k of Object.keys(p) as Array<keyof typeof p>) {
+        p[k] = { ...p[k], x: p[k].x + xOffset }
+      }
+      return f.update({ lane, valid: true, joints: p }, 100)
+    }
+
+    // Well-spaced P1 (25%) and P2 (75%) -> OK
+    const good = evaluateSpotLock({ P1: mk('P1', 0), P2: mk('P2', 0) }, SYNTH_W, SYNTH_H, false, true)
+    expect(good.ok).toBe(true)
+    expect(good.issue).toBeNull()
+
+    // Crowded P1 & P2 pushed right next to each other -> too-close
+    const close = evaluateSpotLock({ P1: mk('P1', 260), P2: mk('P2', -260) }, SYNTH_W, SYNTH_H, false, true)
+    expect(close.ok).toBe(false)
+    expect(close.issue).toBe('too-close')
+
+    // Solo player centered -> OK
+    const soloCentered = evaluateSpotLock({ P1: mk('P1', 320), P2: null }, SYNTH_W, SYNTH_H, true, true)
+    expect(soloCentered.ok).toBe(true)
+  })
+
+  it('rehearsal-features extracts normalized 16-number rows, detects moves, and summarizes clips', () => {
+    const cal = makeTestCalibration('P1', 1)
+    const f = new TrackFilter('P1')
+    const duckPose = buildSyntheticPose('P1', { action: 'duck', scale: 1, confidence: 0.95 })!
+    const pf = f.update({ lane: 'P1', valid: true, joints: duckPose }, 100)
+    const row = extractFeatureRow(
+      pf,
+      cal,
+      { forwardReachM: 0.45, zPunchPct: 100, pitchDeg: 0, verticalComp: 1, hasWorld: true },
+      2,
+      250,
+    )
+    expect(row.noseDropH).toBeGreaterThan(0.14)
+    expect(evaluateMoveDetector('duck', row).fired).toBe(true)
+    expect(evaluateMoveDetector('punch', row).fired).toBe(true) // 0.45m 3D Z-punch
+    const sum = summarizeClip([row])
+    expect(sum.frameCount).toBe(1)
+    expect(sum.maxNoseDropH).toBeGreaterThan(0.14)
+    expect(sum.maxInferredCount).toBe(2)
   })
 })

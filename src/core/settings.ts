@@ -75,6 +75,8 @@ export type Settings = {
   smallRoom: boolean
   /** Tall Frame (4:3): request uncropped 4:3 vertical FOV for ~25% more headroom & legroom. */
   tallFrame: boolean
+  /** Warm-Up Practice: let players try the game's movement before each match, then raise hands when ready. */
+  practiceBeforeGame: boolean
   modelVariant: PoseModelVariant
   providerMode: ProviderMode
 }
@@ -92,6 +94,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cameraProfile: 'small-room',
   smallRoom: true,
   tallFrame: false,
+  practiceBeforeGame: true,
   modelVariant: 'full',
   providerMode: 'full-frame',
 }
@@ -122,6 +125,7 @@ function clampSettings(raw: Partial<Settings>): Settings {
     cameraProfile,
     smallRoom: Boolean(raw.smallRoom ?? DEFAULT_SETTINGS.smallRoom),
     tallFrame: Boolean(raw.tallFrame ?? DEFAULT_SETTINGS.tallFrame),
+    practiceBeforeGame: Boolean(raw.practiceBeforeGame ?? DEFAULT_SETTINGS.practiceBeforeGame),
     modelVariant: raw.modelVariant === 'lite' ? 'lite' : 'full',
     providerMode: raw.providerMode === 'split-crop' ? 'split-crop' : 'full-frame',
   }

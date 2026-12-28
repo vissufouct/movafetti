@@ -5,7 +5,7 @@ import { containRect, toScreen, type ContentRect } from '../core/transform'
 import type { FrameInput, GameId, JointName, Lane } from '../core/types'
 import { LANES } from '../core/types'
 import { GAMES } from '../core/strings'
-import type { CalStatus } from '../core/calibration'
+import type { CalStatus, SpotLockState } from '../core/calibration'
 import type { ReadyState } from '../core/readiness'
 import type { LaserState } from '../games/laser-dodge'
 import { LASER_TUNING } from '../games/laser-dodge'
@@ -560,18 +560,149 @@ function drawTopHud(
 export type CalibrationOverlayInfo = {
   activeLane: Lane
   activeName: string
-  stage: 'calibrating' | 'wait-hand'
+  stage: 'spot-lock' | 'calibrating' | 'wait-hand'
   phase: 'relaxed' | 'wide' | 'overhead' | 'done'
   progress: number
   reduced: boolean
   handProgress: number
   solo: boolean
+  spotLock?: SpotLockState
+  lockedHomeX?: Partial<Record<Lane, number>>
+  lockedDividerX?: number
+}
+
+/**
+ * Draws Step 0 ("Lock Your Spots") before sequential calibration so players
+ * center themselves and leave safe spacing between each other before posture checks.
+ */
+function drawSpotLockOverlay(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  info: CalibrationOverlayInfo,
+) {
+  const spot = info.spotLock
+  const floorY = rect.y + rect.h * 0.88
+  const statusColor = !spot ? GOLD : spot.ok ? '#34d399' : spot.issue === 'too-close' ? RED : GOLD
+
+  ctx.save()
+  if (info.solo) {
+    // Center target circle for 1P
+    const cx = rect.x + rect.w * 0.5
+    ctx.strokeStyle = statusColor
+    ctx.lineWidth = 5
+    ctx.beginPath()
+    ctx.ellipse(cx, floorY, rect.w * 0.14, rect.h * 0.036, 0, 0, Math.PI * 2)
+    ctx.stroke()
+
+    ctx.setLineDash([12, 8])
+    ctx.globalAlpha = 0.7
+    ctx.beginPath()
+    ctx.roundRect(cx - rect.w * 0.16, rect.y + rect.h * 0.16, rect.w * 0.32, rect.h * 0.72, 24)
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.globalAlpha = 1
+  } else {
+    // Dynamic divider + Left/Right target circles for 2P
+    const divX = rect.x + rect.w * (spot?.dividerX ?? 0.5)
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'
+    ctx.lineWidth = 3
+    ctx.setLineDash([10, 8])
+    ctx.beginPath()
+    ctx.moveTo(divX, rect.y + rect.h * 0.14)
+    ctx.lineTo(divX, rect.y + rect.h * 0.9)
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    const p1TargetX = rect.x + rect.w * 0.25
+    const p2TargetX = rect.x + rect.w * 0.75
+    for (const [cx, col, lbl] of [
+      [p1TargetX, P1_COLOR, 'P1 SPOT'],
+      [p2TargetX, P2_COLOR, 'P2 SPOT'],
+    ] as const) {
+      ctx.strokeStyle = spot?.ok ? '#34d399' : col
+      ctx.lineWidth = 4.5
+      ctx.beginPath()
+      ctx.ellipse(cx, floorY, rect.w * 0.13, rect.h * 0.034, 0, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.fillStyle = spot?.ok ? '#34d399' : col
+      ctx.font = `900 ${Math.round(Math.max(15, rect.h * 0.022))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.fillText(lbl, cx, floorY + 26)
+    }
+
+    // Live spacing bar between P1 and P2 when both are detected
+    if (spot && spot.p1X !== null && spot.p2X !== null) {
+      const x1 = rect.x + spot.p1X * rect.w
+      const x2 = rect.x + spot.p2X * rect.w
+      const barY = rect.y + rect.h * 0.54
+      ctx.strokeStyle = statusColor
+      ctx.lineWidth = 6
+      ctx.beginPath()
+      ctx.moveTo(x1, barY)
+      ctx.lineTo(x2, barY)
+      ctx.stroke()
+      ctx.fillStyle = statusColor
+      ctx.font = `900 ${Math.round(Math.max(18, rect.h * 0.028))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      const gapLabel =
+        spot.issue === 'too-close'
+          ? '◀  STEP APART  ▶'
+          : spot.ok
+            ? '✓ SAFE SPACING'
+            : spot.issue === 'shift-left'
+              ? '◀ SHIFT LEFT'
+              : 'SHIFT RIGHT ▶'
+      ctx.fillText(gapLabel, (x1 + x2) / 2, barY - 14)
+    }
+  }
+
+  // Big distance-readable Step 0 card at top-center
+  const bw = Math.min(rect.w * 0.78, 760)
+  const bh = Math.max(144, rect.h * 0.21)
+  const bx = rect.x + rect.w / 2 - bw / 2
+  const by = rect.y + rect.h * 0.14
+  ctx.fillStyle = 'rgba(6, 11, 24, 0.92)'
+  ctx.strokeStyle = statusColor
+  ctx.lineWidth = 4.5
+  ctx.shadowColor = statusColor
+  ctx.shadowBlur = 18
+  ctx.beginPath()
+  ctx.roundRect(bx, by, bw, bh, 22)
+  ctx.fill()
+  ctx.stroke()
+  ctx.shadowBlur = 0
+
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillStyle = GOLD
+  ctx.font = `900 ${Math.round(Math.min(18, bh * 0.13))}px system-ui, sans-serif`
+  ctx.fillText('STEP 0 · CHOOSE YOUR SPOTS', bx + bw / 2, by + bh * 0.22)
+
+  ctx.fillStyle = statusColor
+  ctx.font = `italic 900 ${Math.round(Math.min(36, bw * 0.052))}px "Arial Black", Impact, sans-serif`
+  ctx.fillText(
+    spot?.ok ? `✋ ${info.solo ? 'RAISE HAND TO CONFIRM' : 'BOTH RAISE A HAND TO CONFIRM'}` : (spot?.message ?? 'STEP INTO VIEW').toUpperCase(),
+    bx + bw / 2,
+    by + bh * 0.54,
+  )
+
+  // Confirm hand-hold progress bar
+  const pw = bw * 0.68
+  ctx.fillStyle = '#1e293b'
+  ctx.beginPath()
+  ctx.roundRect(bx + bw / 2 - pw / 2, by + bh * 0.78, pw, 12, 6)
+  ctx.fill()
+  ctx.fillStyle = '#34d399'
+  ctx.beginPath()
+  ctx.roundRect(bx + bw / 2 - pw / 2, by + bh * 0.78, pw * Math.min(1, info.handProgress), 12, 6)
+  ctx.fill()
+  ctx.restore()
 }
 
 /**
  * Draws the hands-free sequential calibration stage:
- * - Highlights only the active player's lane
- * - Shows a small example avatar card demonstrating the exact target posture
+ * - Step 0: Both players lock their center & spacing spots (raise hand to confirm)
+ * - Step 1-3: Highlights only the active player's lane with Example Posture Avatar Card
  * - Or shows a big "RAISE HAND TO CALIBRATE" prompt when switching to P2
  */
 export function drawCalibrationOverlay(
@@ -579,9 +710,17 @@ export function drawCalibrationOverlay(
   rect: ContentRect,
   info: CalibrationOverlayInfo,
 ) {
+  if (info.stage === 'spot-lock') {
+    drawSpotLockOverlay(ctx, rect, info)
+    return
+  }
   if (!info.solo) drawCentreDivider(ctx, rect)
   const color = info.activeLane === 'P1' ? P1_COLOR : P2_COLOR
-  const cx = rect.x + rect.w * (info.solo ? 0.5 : info.activeLane === 'P1' ? 0.25 : 0.75)
+  const lockedFrac = info.lockedHomeX?.[info.activeLane]
+  const cx =
+    lockedFrac !== undefined
+      ? rect.x + rect.w * lockedFrac
+      : rect.x + rect.w * (info.solo ? 0.5 : info.activeLane === 'P1' ? 0.25 : 0.75)
   const floorY = rect.y + rect.h * 0.88
 
   // Highlight active lane floor mark & outline

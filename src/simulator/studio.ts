@@ -1,6 +1,7 @@
 import { clock } from '../core/clock'
 import { GAMES } from '../core/strings'
 import { DIFFICULTIES, GAME_ORDER, type Difficulty, type GameId, type Lane } from '../core/types'
+import { CAMERA_PROFILES, type CameraProfile } from '../core/settings'
 import type { PlayerCount, SoloMode } from '../core/session'
 import type { SyntheticAction, SyntheticPoseProvider } from '../providers/synthetic'
 import type { Calibration } from '../core/calibration'
@@ -15,19 +16,31 @@ export interface SimulatorHost {
     soloMode: SoloMode
     difficulty: Difficulty
     lowImpact: boolean
-    smallRoom: boolean
+    cameraProfile: CameraProfile
   }): void
   enterSimulatedCircuit(opts: {
     players: PlayerCount
     soloMode: SoloMode
     difficulty: Difficulty
     lowImpact: boolean
+    cameraProfile: CameraProfile
+  }): void
+  enterSimulatedCalibration(opts: {
+    players: PlayerCount
+    soloMode: SoloMode
+    cameraProfile: CameraProfile
+  }): void
+  enterSimulatedTournament(opts: {
+    difficulty: Difficulty
+    lowImpact: boolean
+    cameraProfile: CameraProfile
   }): void
   openSimulatedOnlineLobby(): void
   fastFinishSimulatedMatch(): void
   triggerStartIfReady(): void
   getSimSnapshot(): {
     screen: string
+    playMode: string
     selectedGame: GameId
     playerCount: PlayerCount
     soloMode: SoloMode
@@ -35,6 +48,9 @@ export interface SimulatorHost {
     matchTimeMs: number
     gameState: unknown
     calibrations: Partial<Record<Lane, Calibration>>
+    calStage: 'spot-lock' | 'calibrating' | 'wait-hand'
+    calLane: Lane
+    calPhase: 'relaxed' | 'wide' | 'overhead' | 'done'
     bestScore: number | null
   }
 }
@@ -42,6 +58,9 @@ export interface SimulatorHost {
 const QUICK_ACTIONS: { id: SyntheticAction; label: string }[] = [
   { id: 'relaxed', label: 'Relax' },
   { id: 'ready', label: '✋ Hand Up' },
+  { id: 'wide', label: '↔ Wide' },
+  { id: 'overhead', label: '🙌 Overhead' },
+  { id: 'centre', label: '⚠ Crowd' },
   { id: 'duck', label: '▼ Duck' },
   { id: 'jump', label: '▲ Jump' },
   { id: 'step-left', label: '◀ Step L' },
@@ -69,11 +88,13 @@ export class SimulatorStudio {
   private soloMode: SoloMode = 'pure'
   private difficulty: Difficulty = 'standard'
   private lowImpact = false
-  private smallRoom = false
+  private cameraProfile: CameraProfile = 'small-room'
   private humanMotion = true
   private autoBot: Record<Lane, boolean> = { P1: true, P2: true }
   private botNextThinkMs: Record<Lane, number> = { P1: 0, P2: 0 }
   private introSeenAtMs: number | null = null
+  private calSpotSeenAtMs: number | null = null
+  private resultSeenAtMs: number | null = null
   private timeScale = 1
   private timer: number | null = null
 
@@ -185,8 +206,28 @@ export class SimulatorStudio {
         statEl.textContent = `${snap.screen} | ${snap.selectedGame} | ${modeStr} | ${(snap.matchTimeMs / 1000).toFixed(1)}s${bestStr}`
       }
 
-      // Drive Auto-Play bots during live match (with realistic human reaction lag, aim scatter, and occasional hesitation)
-      if (snap.screen === 'intro') {
+      // Drive Auto-Play bots across Calibration (Step 0 + Sequential), Intro, Ready, Result (Circuit), and Play
+      if (snap.screen === 'calibrate') {
+        const now = clock.now()
+        this.introSeenAtMs = null
+        this.resultSeenAtMs = null
+        if (snap.calStage === 'spot-lock') {
+          if (this.calSpotSeenAtMs === null) this.calSpotSeenAtMs = now
+          const act: SyntheticAction = now - this.calSpotSeenAtMs >= 1600 ? 'ready' : 'relaxed'
+          if (this.autoBot.P1) synth.setAction('P1', act)
+          if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', act)
+        } else if (snap.calStage === 'wait-hand') {
+          this.calSpotSeenAtMs = null
+          if (this.autoBot[snap.calLane]) synth.setAction(snap.calLane, 'ready')
+        } else {
+          this.calSpotSeenAtMs = null
+          const want: SyntheticAction =
+            snap.calPhase === 'relaxed' ? 'relaxed' : snap.calPhase === 'wide' ? 'wide' : 'overhead'
+          if (this.autoBot[snap.calLane]) synth.setAction(snap.calLane, want)
+        }
+      } else if (snap.screen === 'intro') {
+        this.calSpotSeenAtMs = null
+        this.resultSeenAtMs = null
         const now = clock.now()
         if (this.introSeenAtMs === null) this.introSeenAtMs = now
         // Let the How-to-Play animation loop visibly for ~2.2 s before Auto-Sim raises its hand
@@ -197,12 +238,37 @@ export class SimulatorStudio {
           if (this.autoBot.P1) synth.setAction('P1', 'relaxed')
           if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'relaxed')
         }
+      } else if (snap.screen === 'practice') {
+        // Warm-Up Practice: wait 2.0s then raise hands so match starts hands-free
+        const now = clock.now()
+        if (this.introSeenAtMs === null) this.introSeenAtMs = now
+        if (now - this.introSeenAtMs >= 2000) {
+          if (this.autoBot.P1) synth.setAction('P1', 'ready')
+          if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'ready')
+        } else {
+          if (this.autoBot.P1) synth.setAction('P1', 'relaxed')
+          if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'relaxed')
+        }
       } else if (snap.screen === 'ready') {
         this.introSeenAtMs = null
+        this.calSpotSeenAtMs = null
+        this.resultSeenAtMs = null
         if (this.autoBot.P1) synth.setAction('P1', 'ready')
         if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'ready')
+      } else if (snap.screen === 'result' && snap.playMode === 'circuit') {
+        // Test hands-free Circuit raise-hand fast-forward on Result screen
+        const now = clock.now()
+        if (this.resultSeenAtMs === null) this.resultSeenAtMs = now
+        if (now - this.resultSeenAtMs >= 2200) {
+          if (this.autoBot.P1) synth.setAction('P1', 'ready')
+        } else {
+          if (this.autoBot.P1) synth.setAction('P1', 'relaxed')
+          if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'relaxed')
+        }
       } else if (snap.screen === 'play' && snap.enginePhase === 'playing') {
         this.introSeenAtMs = null
+        this.calSpotSeenAtMs = null
+        this.resultSeenAtMs = null
         const now = clock.now()
         const driveLane = (lane: Lane, skill: 'good' | 'casual') => {
           if (this.humanMotion && now < this.botNextThinkMs[lane]) return
@@ -307,11 +373,14 @@ export class SimulatorStudio {
         <select class="sim-select" data-sim="diff">
           ${DIFFICULTIES.map((d) => `<option value="${d}" ${d === this.difficulty ? 'selected' : ''}>${d}</option>`).join('')}
         </select>
+        <select class="sim-select" data-sim="profile" style="flex:1;">
+          ${CAMERA_PROFILES.map((p) => `<option value="${p.id}" ${p.id === this.cameraProfile ? 'selected' : ''}>${p.label}</option>`).join('')}
+        </select>
+      </div>
+
+      <div class="sim-row">
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
           <input type="checkbox" data-sim="low" ${this.lowImpact ? 'checked' : ''} /> Low Impact
-        </label>
-        <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
-          <input type="checkbox" data-sim="smallRoom" ${this.smallRoom ? 'checked' : ''} /> Small Room
         </label>
         <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;color:#facc15;font-weight:700;">
           <input type="checkbox" data-sim="humanMotion" ${this.humanMotion ? 'checked' : ''} /> 🧑 Human-Like
@@ -321,6 +390,11 @@ export class SimulatorStudio {
       <div class="sim-row">
         <button class="sim-btn primary" data-sim="launch" style="flex:1;">▶ Enter Simulated Match</button>
         <button class="sim-btn accent" data-sim="circuit">🏁 3-Game Circuit</button>
+      </div>
+
+      <div class="sim-row">
+        <button class="sim-btn" data-sim="cal" style="border-color:#ffd84d;color:#ffd84d;">🎯 Step 0 Calibration</button>
+        <button class="sim-btn" data-sim="tournament" style="border-color:#c084fc;color:#e9d5ff;">🏆 4P Tournament</button>
       </div>
 
       <div class="sim-row">
@@ -394,8 +468,8 @@ export class SimulatorStudio {
     this.el.querySelector<HTMLInputElement>('[data-sim="low"]')?.addEventListener('change', (e) => {
       this.lowImpact = (e.target as HTMLInputElement).checked
     })
-    this.el.querySelector<HTMLInputElement>('[data-sim="smallRoom"]')?.addEventListener('change', (e) => {
-      this.smallRoom = (e.target as HTMLInputElement).checked
+    this.el.querySelector<HTMLSelectElement>('[data-sim="profile"]')?.addEventListener('change', (e) => {
+      this.cameraProfile = (e.target as HTMLSelectElement).value as CameraProfile
     })
     this.el.querySelector<HTMLInputElement>('[data-sim="humanMotion"]')?.addEventListener('change', (e) => {
       this.humanMotion = (e.target as HTMLInputElement).checked
@@ -409,7 +483,7 @@ export class SimulatorStudio {
         soloMode: this.soloMode,
         difficulty: this.difficulty,
         lowImpact: this.lowImpact,
-        smallRoom: this.smallRoom,
+        cameraProfile: this.cameraProfile,
       })
     })
     this.el.querySelector('[data-sim="circuit"]')?.addEventListener('click', () => {
@@ -418,6 +492,22 @@ export class SimulatorStudio {
         soloMode: this.soloMode,
         difficulty: this.difficulty,
         lowImpact: this.lowImpact,
+        cameraProfile: this.cameraProfile,
+      })
+    })
+    this.el.querySelector('[data-sim="cal"]')?.addEventListener('click', () => {
+      this.calSpotSeenAtMs = null
+      this.host.enterSimulatedCalibration({
+        players: this.playerCount,
+        soloMode: this.soloMode,
+        cameraProfile: this.cameraProfile,
+      })
+    })
+    this.el.querySelector('[data-sim="tournament"]')?.addEventListener('click', () => {
+      this.host.enterSimulatedTournament({
+        difficulty: this.difficulty,
+        lowImpact: this.lowImpact,
+        cameraProfile: this.cameraProfile,
       })
     })
     this.el.querySelector('[data-sim="online"]')?.addEventListener('click', () => {

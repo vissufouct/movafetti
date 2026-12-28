@@ -56,6 +56,125 @@ export type CalPrompt =
 
 export type CalStatus = { phase: CalPhase; progress: number; prompt: CalPrompt; reduced: boolean }
 
+export type SpotLockIssue = 'need-players' | 'too-close' | 'shift-left' | 'shift-right' | 'step-back' | null
+
+export type SpotLockState = {
+  ok: boolean
+  issue: SpotLockIssue
+  message: string
+  p1X: number | null
+  p2X: number | null
+  dividerX: number
+  separationRatio: number
+  narrowRoom: boolean
+}
+
+/**
+ * Step 0 ("Lock Your Spots") evaluator before posture calibration.
+ * Ensures players are centered, have safe spacing between them in 2P, and fit cleanly in frame.
+ */
+export function evaluateSpotLock(
+  players: Record<Lane, PlayerFrame | null>,
+  frameW: number,
+  frameH: number,
+  solo: boolean,
+  smallRoom: boolean,
+): SpotLockState {
+  const p1 = players.P1
+  const p2 = players.P2
+  const hasTorso = (f: PlayerFrame | null) =>
+    Boolean(f && f.valid && f.j.lHip.ok && f.j.rHip.ok && f.j.lShoulder.ok && f.j.rShoulder.ok)
+
+  if (solo) {
+    if (!hasTorso(p1) || !p1) {
+      return {
+        ok: false,
+        issue: 'need-players',
+        message: 'Step into the center circle',
+        p1X: null,
+        p2X: null,
+        dividerX: 0.5,
+        separationRatio: 0,
+        narrowRoom: false,
+      }
+    }
+    const hipX = (p1.j.lHip.x + p1.j.rHip.x) / 2
+    const p1X = hipX / Math.max(1, frameW)
+    if (p1X < 0.34) {
+      return { ok: false, issue: 'shift-right', message: 'Move slightly right toward center', p1X, p2X: null, dividerX: 0.5, separationRatio: 0, narrowRoom: false }
+    }
+    if (p1X > 0.66) {
+      return { ok: false, issue: 'shift-left', message: 'Move slightly left toward center', p1X, p2X: null, dividerX: 0.5, separationRatio: 0, narrowRoom: false }
+    }
+    if (!p1.j.nose.ok || p1.j.nose.y < frameH * 0.03 || (!smallRoom && (!p1.j.lAnkle.ok || !p1.j.rAnkle.ok))) {
+      return { ok: false, issue: 'step-back', message: 'Step back slightly so you fit cleanly', p1X, p2X: null, dividerX: 0.5, separationRatio: 0, narrowRoom: false }
+    }
+    return { ok: true, issue: null, message: 'Great spot! Raise your hand to confirm', p1X, p2X: null, dividerX: 0.5, separationRatio: 0, narrowRoom: false }
+  }
+
+  // 2P mode: both players stand in view together first
+  const p1Ok = hasTorso(p1)
+  const p2Ok = hasTorso(p2)
+  const p1HipX = p1Ok && p1 ? (p1.j.lHip.x + p1.j.rHip.x) / 2 : null
+  const p2HipX = p2Ok && p2 ? (p2.j.lHip.x + p2.j.rHip.x) / 2 : null
+  const p1X = p1HipX !== null ? p1HipX / Math.max(1, frameW) : null
+  const p2X = p2HipX !== null ? p2HipX / Math.max(1, frameW) : null
+
+  if (!p1Ok || !p2Ok || !p1 || !p2 || p1HipX === null || p2HipX === null || p1X === null || p2X === null) {
+    return {
+      ok: false,
+      issue: 'need-players',
+      message: 'Both players step onto your left & right spots',
+      p1X,
+      p2X,
+      dividerX: 0.5,
+      separationRatio: 0,
+      narrowRoom: false,
+    }
+  }
+
+  const w1 = dist(p1.j.lShoulder, p1.j.rShoulder)
+  const w2 = dist(p2.j.lShoulder, p2.j.rShoulder)
+  const avgW = Math.max(40, (w1 + w2) / 2)
+  const sepPx = Math.abs(p2HipX - p1HipX)
+  const separationRatio = sepPx / avgW
+  const midX = (p1X + p2X) / 2
+  const dividerX = Math.max(0.38, Math.min(0.62, midX))
+  const narrowRoom = separationRatio < 3.0
+
+  if (separationRatio < 2.2 || sepPx < frameW * 0.24) {
+    return {
+      ok: false,
+      issue: 'too-close',
+      message: 'Too close! Step apart so arms do not bump',
+      p1X,
+      p2X,
+      dividerX,
+      separationRatio,
+      narrowRoom: true,
+    }
+  }
+  if (Math.min(p1X, p2X) < 0.13 || midX < 0.36) {
+    return { ok: false, issue: 'shift-right', message: 'Both players shift slightly right', p1X, p2X, dividerX, separationRatio, narrowRoom }
+  }
+  if (Math.max(p1X, p2X) > 0.87 || midX > 0.64) {
+    return { ok: false, issue: 'shift-left', message: 'Both players shift slightly left', p1X, p2X, dividerX, separationRatio, narrowRoom }
+  }
+  if (!p1.j.nose.ok || !p2.j.nose.ok || p1.j.nose.y < frameH * 0.03 || p2.j.nose.y < frameH * 0.03) {
+    return { ok: false, issue: 'step-back', message: 'Step back slightly for headroom', p1X, p2X, dividerX, separationRatio, narrowRoom }
+  }
+  return {
+    ok: true,
+    issue: null,
+    message: 'Great spacing! Both raise a hand to lock spots',
+    p1X,
+    p2X,
+    dividerX,
+    separationRatio,
+    narrowRoom,
+  }
+}
+
 type Snap = Record<JointName, Vec>
 
 const FRAMING: JointName[] = ['nose', 'lWrist', 'rWrist', 'lAnkle', 'rAnkle', 'lShoulder', 'rShoulder', 'lHip', 'rHip']

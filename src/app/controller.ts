@@ -1,6 +1,6 @@
 import { AudioEngine } from '../audio/engine'
 import { AntiTeleportGuard, AutoScaleAdapter, computeDynamicRoi, OneEuroTrackFilter } from '../core/accuracy-lab'
-import { Calibrator, DriftMonitor, type Calibration, type CalPrompt } from '../core/calibration'
+import { Calibrator, DriftMonitor, evaluateSpotLock, type Calibration, type CalPrompt, type SpotLockIssue, type SpotLockState } from '../core/calibration'
 import { clock } from '../core/clock'
 import { ENGINE_TUNING, MatchEngine, type PauseReason } from '../core/engine'
 import { TrackFilter } from '../core/filter'
@@ -147,8 +147,13 @@ export class MotionPartyApp {
   /** Per-player calibration cache for Tournament / 3+ players (cleared on End Session / New Tournament). */
   private calibratedByName = new Map<string, Calibration>()
   private calQueue: Lane[] = []
-  private calStage: 'calibrating' | 'wait-hand' = 'calibrating'
+  private calStage: 'spot-lock' | 'calibrating' | 'wait-hand' = 'spot-lock'
   private calWaitHandMs = 0
+  private spotLockState: SpotLockState | null = null
+  private spotLockLastIssue: SpotLockIssue | 'ok' | null = null
+  private spotLockSpokenAtMs = 0
+  private lockedHomeX: Partial<Record<Lane, number>> = {}
+  private lockedDividerX = 0.5
   private calLastPhase: 'relaxed' | 'wide' | 'overhead' | 'done' = 'relaxed'
   private calSpokeHold = false
   private calBipCount = 0
@@ -176,11 +181,15 @@ export class MotionPartyApp {
   private tournament: TournamentState | null = null
   private tournamentNames: string[] = []
   private tournamentPerGameSec = 30
+  private tournamentGamesPerMatch = 3
   private tournamentRecordedMatchId = ''
   private currentMatchId = ''
   private copycatSwapStarter = false
   private lastResult: Result | null = null
   private practiceDone: Record<Lane, boolean> = { P1: false, P2: false }
+  private practiceEnteredMs = 0
+  private practiceSpokeReady = false
+  private practicedGameKey: string | null = null
 
   // Active match
   private engine: MatchEngine<unknown, unknown, unknown> | null = null
@@ -235,6 +244,9 @@ export class MotionPartyApp {
   private idleCheckTimer: number | null = null
   private circuitAutoNextTimer: number | null = null
   private circuitAutoNextSec = 0
+  private circuitGestureHoldMs = 0
+  private circuitScreenEnteredMs = 0
+  private circuitAdvanceFn: (() => void) | null = null
   private lastOrientation = ''
   private hoverPreviewRaf: number | null = null
   private hoverPreviewCanvas: HTMLCanvasElement | null = null
@@ -581,6 +593,8 @@ export class MotionPartyApp {
       this.circuitAutoNextTimer = null
     }
     this.circuitAutoNextSec = 0
+    this.circuitGestureHoldMs = 0
+    this.circuitAdvanceFn = null
   }
 
   private go(next: ScreenId) {
@@ -694,23 +708,28 @@ export class MotionPartyApp {
     this.calSpokeHold = false
     this.calBipCount = 0
     this.calWaitHandMs = 0
+    this.spotLockState = null
+    this.spotLockLastIssue = null
+    this.spotLockSpokenAtMs = 0
+    this.lockedHomeX = {}
+    this.lockedDividerX = 0.5
 
     if (this.isOnline) {
       const myLane = this.onlineLocalLane
       if (forceAll) delete this.calibrations[myLane]
       this.calQueue = [myLane]
-      this.calStage = 'calibrating'
+      this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak(`${this.playerNameForLane(myLane)}, stand relaxed to calibrate.`)
+      this.audio.speak(`${this.playerNameForLane(myLane)}, step into the center circle and raise your hand to lock your spot.`)
       return
     }
 
     if (this.isSolo) {
       if (forceAll) this.calibrations = {}
       this.calQueue = ['P1']
-      this.calStage = 'calibrating'
+      this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak('Player 1, stand relaxed to calibrate.')
+      this.audio.speak('Step into the center circle, then raise your hand to lock your spot.')
       return
     }
 
@@ -738,22 +757,52 @@ export class MotionPartyApp {
         return
       }
       this.calQueue = q
-      this.calStage = 'calibrating'
+      this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak(`${this.playerNameForLane(q[0])}, stand relaxed to calibrate.`)
+      this.audio.speak('Both players, step onto your spots with space between you, then raise your hands to confirm.')
       return
     }
 
     this.calibrations = {}
     this.calQueue = ['P1', 'P2']
-    this.calStage = 'calibrating'
+    this.calStage = 'spot-lock'
     this.go('calibrate')
-    this.audio.speak(`${this.playerNameForLane('P1')}, stand relaxed to calibrate.`)
+    this.audio.speak('Both players, step onto your spots with space between you, then raise your hands to confirm.')
+  }
+
+  private confirmSpotLockAndBeginCalibration() {
+    const spot = this.spotLockState
+    if (spot) {
+      if (spot.p1X !== null) this.lockedHomeX.P1 = spot.p1X
+      if (spot.p2X !== null) this.lockedHomeX.P2 = spot.p2X
+      this.lockedDividerX = spot.dividerX
+      if (spot.narrowRoom) {
+        this.calibrators.P1.reduced = true
+        this.calibrators.P2.reduced = true
+      }
+    }
+    this.calStage = 'calibrating'
+    this.calWaitHandMs = 0
+    this.calLastPhase = 'relaxed'
+    this.calSpokeHold = false
+    this.calBipCount = 0
+    this.audio.playSfx('ready')
+    const firstLane = this.calQueue[0] ?? 'P1'
+    this.audio.speak(`Spots locked! ${this.playerNameForLane(firstLane)}, stand relaxed to calibrate.`)
+    this.renderUI()
   }
 
   private enterPracticeOrReady() {
     this.practiceDone = { P1: false, P2: false }
+    this.practiceEnteredMs = clock.now()
+    this.practiceSpokeReady = false
+    this.practicedGameKey = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+    this.readiness.reset()
+    this.lastCountdownDigit = null
     this.go('practice')
+    const g = GAMES[this.selectedGame]
+    const handCue = this.isSolo ? 'raise your hand' : 'both players raise a hand'
+    this.audio.speak(`Practice ${g.title}! ${g.practicePrompt} When you're ready, ${handCue} to start the match!`)
   }
 
   private introNext: 'auto' | 'ready' | 'home' | 'choose' = 'auto'
@@ -766,6 +815,37 @@ export class MotionPartyApp {
     )
   }
 
+  private anyHandRaised(): boolean {
+    if (!this.lastFrame) return false
+    const lanes: readonly Lane[] = this.isSolo ? ['P1'] : LANES
+    for (const lane of lanes) {
+      const pf = this.lastFrame.players[lane]
+      if (!pf || !pf.valid) continue
+      const j = pf.j
+      const shY =
+        j.lShoulder.ok && j.rShoulder.ok
+          ? (j.lShoulder.y + j.rShoulder.y) / 2
+          : j.lShoulder.ok
+            ? j.lShoulder.y
+            : j.rShoulder.ok
+              ? j.rShoulder.y
+              : null
+      if (shY !== null && ((j.lWrist.ok && j.lWrist.y < shY) || (j.rWrist.ok && j.rWrist.y < shY))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private speakCircuitGamePrompt(prefix = '') {
+    if (this.playMode !== 'circuit' || !this.circuit) return
+    const g = GAMES[this.selectedGame]
+    const num = this.circuit.index + 1
+    const total = this.circuit.games.length
+    const handCue = this.isSolo ? 'Raise your hand to start!' : 'Both players, raise a hand to start!'
+    this.audio.speak(`${prefix}Game ${num} of ${total}: ${g.title}. ${g.action}. ${handCue}`)
+  }
+
   private enterIntro(next: 'auto' | 'ready' | 'home' | 'choose' = 'auto') {
     this.introStartMs = clock.now()
     this.introNext = next
@@ -775,6 +855,9 @@ export class MotionPartyApp {
     this.readiness.reset()
     this.lastCountdownDigit = null
     this.go('intro')
+    if (this.playMode === 'circuit' && this.circuit && (next === 'ready' || this.introWaitForHand)) {
+      this.speakCircuitGamePrompt()
+    }
   }
 
   private finishIntro() {
@@ -800,7 +883,12 @@ export class MotionPartyApp {
     }
   }
 
-  private enterReady() {
+  private enterReady(fromCalibration = false) {
+    const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+    if (this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key) {
+      this.enterPracticeOrReady()
+      return
+    }
     if (this.synthetic) {
       this.synthetic.centerSolo = this.isPureSolo
     }
@@ -810,6 +898,11 @@ export class MotionPartyApp {
     this.driftWarning = false
     this.lastCountdownDigit = null
     this.go('ready')
+    if (this.playMode === 'circuit' && this.circuit) {
+      this.speakCircuitGamePrompt(fromCalibration ? 'Calibration complete! ' : '')
+    } else if (fromCalibration) {
+      this.audio.speak('Calibration complete! Hand up to start.')
+    }
   }
 
   private manualStartReady() {
@@ -1065,7 +1158,8 @@ export class MotionPartyApp {
       this.screen === 'practice' ||
       this.screen === 'intro' ||
       this.screen === 'ready' ||
-      this.screen === 'play'
+      this.screen === 'play' ||
+      (this.playMode === 'circuit' && (this.screen === 'result' || this.screen === 'circuit-done'))
     if (!activeStage || !this.provider || !this.provider.status().ready) return
 
     const raw = this.provider.process(this.camera.videoElement, now)
@@ -1163,9 +1257,18 @@ export class MotionPartyApp {
 
   private tickStage(now: number, dtMs: number) {
     if (this.screen === 'intro') {
+      const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+      const willPractice = this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key
       if (this.introWaitForHand) {
         const players = this.lastFrame?.players ?? { P1: null, P2: null }
         const rs = this.readiness.update(players, now, this.isSolo)
+        if (willPractice) {
+          // Go straight into Warm-Up Practice on hand-raise (avoid double 3-2-1 countdown)
+          if (rs.lanes.P1.latched && (this.isSolo || rs.lanes.P2.latched)) {
+            this.enterPracticeOrReady()
+          }
+          return
+        }
         if (rs.countdownDigit !== this.lastCountdownDigit) {
           if (rs.countdownDigit !== null) this.audio.playSfx('countdown')
           this.lastCountdownDigit = rs.countdownDigit
@@ -1190,6 +1293,58 @@ export class MotionPartyApp {
       const activeLane = this.calQueue[0]
       if (!activeLane) {
         this.enterReady()
+        return
+      }
+
+      if (this.calStage === 'spot-lock') {
+        const soloSpot = this.isSolo || this.isOnline
+        const spot = evaluateSpotLock(this.lastFrame.players, this.frameW, this.frameH, soloSpot, this.settings.smallRoom)
+        this.spotLockState = spot
+
+        // Throttled voice coaching when spacing/centering status changes
+        const issueKey = spot.ok ? 'ok' : spot.issue
+        if (issueKey !== this.spotLockLastIssue && now - this.spotLockSpokenAtMs >= 2600) {
+          this.spotLockLastIssue = issueKey
+          this.spotLockSpokenAtMs = now
+          if (spot.ok) {
+            this.audio.speak(soloSpot ? 'Great spot! Raise your hand to confirm.' : 'Great spacing! Both raise a hand to confirm.')
+          } else if (spot.issue === 'too-close') {
+            this.audio.speak('Too close! Step apart so your arms do not bump.')
+          } else if (spot.issue === 'shift-left') {
+            this.audio.speak('Shift slightly left.')
+          } else if (spot.issue === 'shift-right') {
+            this.audio.speak('Shift slightly right.')
+          } else if (spot.issue === 'step-back') {
+            this.audio.speak('Step back slightly.')
+          }
+        }
+
+        // Check hand-up confirmation when spots are valid
+        const isRaised = (lane: Lane) => {
+          const pf = this.lastFrame?.players[lane]
+          if (!pf || !pf.valid) return false
+          const j = pf.j
+          const shY =
+            j.lShoulder.ok && j.rShoulder.ok
+              ? (j.lShoulder.y + j.rShoulder.y) / 2
+              : j.lShoulder.ok
+                ? j.lShoulder.y
+                : j.rShoulder.ok
+                  ? j.rShoulder.y
+                  : null
+          return shY !== null && ((j.lWrist.ok && j.lWrist.y < shY) || (j.rWrist.ok && j.rWrist.y < shY))
+        }
+        const confirmedHand = spot.ok && (soloSpot ? isRaised(activeLane) : isRaised('P1') && isRaised('P2'))
+        if (confirmedHand) {
+          this.calWaitHandMs += dtMs
+          if (this.calWaitHandMs >= 600) {
+            this.confirmSpotLockAndBeginCalibration()
+            return
+          }
+        } else {
+          this.calWaitHandMs = Math.max(0, this.calWaitHandMs - dtMs * 2)
+        }
+        this.updateLiveOverlayText()
         return
       }
 
@@ -1287,8 +1442,7 @@ export class MotionPartyApp {
           this.audio.speak('Calibration complete!')
           this.go('online-lobby')
         } else {
-          this.audio.speak('Calibration complete! Hand up to start.')
-          this.enterReady()
+          this.enterReady(true)
         }
       }
       this.updateLiveOverlayText()
@@ -1334,6 +1488,27 @@ export class MotionPartyApp {
           this.renderUI()
         }
       }
+      const allPracticed = this.isSolo ? this.practiceDone.P1 : this.practiceDone.P1 && this.practiceDone.P2
+      if (allPracticed && !this.practiceSpokeReady) {
+        this.practiceSpokeReady = true
+        this.audio.speak(
+          this.isSolo
+            ? 'Nice! Raise your hand whenever you are ready to start!'
+            : 'Nice! Both players raise a hand when you are ready to start!',
+        )
+      }
+      // Hands-free start from Practice: after 1.5 s grace window, both players raise a hand to trigger 3-2-1 countdown!
+      if (now - this.practiceEnteredMs >= 1500) {
+        const players = this.lastFrame?.players ?? { P1: null, P2: null }
+        const rs = this.readiness.update(players, now, this.isSolo)
+        if (rs.countdownDigit !== this.lastCountdownDigit) {
+          if (rs.countdownDigit !== null) this.audio.playSfx('countdown')
+          this.lastCountdownDigit = rs.countdownDigit
+        }
+        if (rs.started) {
+          this.startMatch(this.copycatSwapStarter)
+        }
+      }
       return
     }
 
@@ -1358,6 +1533,35 @@ export class MotionPartyApp {
       return
     }
 
+    // Hands-free Party Circuit raise-hand gesture on Result & Final Champion screens
+    if (
+      this.playMode === 'circuit' &&
+      (this.screen === 'result' || this.screen === 'circuit-done') &&
+      this.circuitAdvanceFn &&
+      (!this.isOnline || this.onlineRole === 'host')
+    ) {
+      const cooldownMs = 1400
+      const holdTargetMs = this.screen === 'circuit-done' ? 1100 : 700
+      if (now - this.circuitScreenEnteredMs >= cooldownMs && this.anyHandRaised()) {
+        this.circuitGestureHoldMs += dtMs
+        if (this.circuitGestureHoldMs >= holdTargetMs) {
+          const fn = this.circuitAdvanceFn
+          this.circuitAdvanceFn = null
+          this.circuitGestureHoldMs = 0
+          this.audio.playSfx('ready')
+          fn()
+          return
+        }
+      } else {
+        this.circuitGestureHoldMs = Math.max(0, this.circuitGestureHoldMs - dtMs * 2)
+      }
+      const bar = this.uiLayer.querySelector<HTMLElement>('[data-circuit-hand-bar]')
+      if (bar) {
+        bar.style.width = `${Math.round(Math.min(1, this.circuitGestureHoldMs / holdTargetMs) * 100)}%`
+      }
+      return
+    }
+
     if (this.screen === 'play' && this.engine) {
       const rep = this.laneTracker.report
       const trackingOk = this.isOnline
@@ -1372,6 +1576,7 @@ export class MotionPartyApp {
           this.engine.pause('lane-ambiguous', UI.returnToSide)
           this.engine.requestResume(true)
           this.audio.stopMusic()
+          if (this.playMode === 'circuit') this.audio.speak('Paused. Return to your side to resume.')
           this.renderUI()
         } else if (now - this.lastGoodTrackingMs > ENGINE_TUNING.gapPauseMs) {
           const who = this.isOnline
@@ -1385,6 +1590,7 @@ export class MotionPartyApp {
           this.engine.pause('tracking-gap', `${who}: step clearly into your lane.`)
           this.engine.requestResume(true)
           this.audio.stopMusic()
+          if (this.playMode === 'circuit') this.audio.speak('Paused. Step back into view to resume.')
           this.renderUI()
         }
 
@@ -1529,14 +1735,26 @@ export class MotionPartyApp {
         phase: st.phase,
         progress: st.progress,
         reduced: st.reduced,
-        handProgress: Math.min(1, this.calWaitHandMs / 500),
-        solo: this.isSolo,
+        handProgress: Math.min(1, this.calWaitHandMs / (this.calStage === 'spot-lock' ? 600 : 500)),
+        solo: this.isSolo || this.isOnline,
+        spotLock: this.spotLockState ?? undefined,
+        lockedHomeX: this.lockedHomeX,
+        lockedDividerX: this.lockedDividerX,
       })
-      drawLiveSkeleton(rc.ctx, rect, this.lastFrame, activeLane, activeLane === 'P1' ? '#22e5ff' : '#ff8a1f', 0.9)
+      if (this.calStage === 'spot-lock' && !this.isSolo && !this.isOnline) {
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.9)
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.9)
+      } else {
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, activeLane, activeLane === 'P1' ? '#22e5ff' : '#ff8a1f', 0.9)
+      }
     } else if (this.screen === 'practice') {
       drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
       drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
       if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
+      if (clock.now() - this.practiceEnteredMs >= 1500) {
+        const rs = this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
+        drawReadyOverlay(rc.ctx, rect, rs, `${GAMES[this.selectedGame].title} · PRACTICE`, this.isSolo)
+      }
     } else if (this.screen === 'intro') {
       const rs = this.introWaitForHand
         ? this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
@@ -1668,7 +1886,9 @@ export class MotionPartyApp {
       const activeLane = this.calQueue[0]
       const el = this.uiLayer.querySelector('[data-cal="active"]')
       if (el && activeLane) {
-        if (this.calStage === 'wait-hand') {
+        if (this.calStage === 'spot-lock') {
+          el.textContent = this.spotLockState?.message ?? 'Step onto your spots, then raise your hand to confirm'
+        } else if (this.calStage === 'wait-hand') {
           el.textContent = `${this.playerNameForLane(activeLane)}: Raise one hand above shoulder to calibrate next`
         } else {
           const s = this.calibrators[activeLane].status()
@@ -2101,10 +2321,16 @@ export class MotionPartyApp {
                 ).join('')}
               </div>
             </div>
-            <label class="toggle-label">
-              <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
-              Low Impact (no jumps or kicks)
-            </label>
+            <div class="row" style="gap:14px;">
+              <label class="toggle-label">
+                <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
+                Warm-Up Practice (try move, then raise hands to start)
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+                Low Impact (no jumps or kicks)
+              </label>
+            </div>
           </div>
         </div>
 
@@ -2203,6 +2429,9 @@ export class MotionPartyApp {
         this.renderUI()
       }),
     )
+    wrap.querySelector<HTMLInputElement>('[data-toggle="practiceBeforeGame"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ practiceBeforeGame: (e.target as HTMLInputElement).checked })
+    })
     wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
     })
@@ -2227,6 +2456,14 @@ export class MotionPartyApp {
         if (chosen.length === 0) return
         this.circuit = createCircuit(this.settings.difficulty, this.settings.lowImpact, this.circuitDurationMin, this.circuitShuffle, undefined, chosen)
         this.selectedGame = this.circuit.games[0]
+        if (!this.camera.isActive && !this.synthetic) {
+          this.go('setup')
+          return
+        }
+        if (this.hasCalibrations) {
+          this.enterIntro('ready')
+          return
+        }
       }
       // Show the animated How-to-Play intro immediately before setup/calibration!
       this.enterIntro('auto')
@@ -2240,8 +2477,15 @@ export class MotionPartyApp {
 
   private renderTournamentSetup() {
     const selCount = this.circuitSelected.size
+    const maxOdd = selCount <= 0 ? 0 : selCount % 2 === 1 ? selCount : Math.max(1, selCount - 1)
+    const toOdd = (n: number) => {
+      if (maxOdd <= 0) return 0
+      const clamped = Math.max(1, Math.min(maxOdd, Math.round(n)))
+      return clamped % 2 === 1 ? clamped : Math.max(1, clamped - 1)
+    }
     const perGameS = Math.max(CIRCUIT_MIN_PER_GAME_S, this.tournamentPerGameSec)
-    const totalMatchSec = selCount * perGameS
+    const gamesPerMatch = toOdd(this.tournamentGamesPerMatch)
+    const totalMatchSec = gamesPerMatch * perGameS
     const totalMin = Math.floor(totalMatchSec / 60)
     const totalRemS = totalMatchSec % 60
     const totalFmt = totalMin > 0 ? `${totalMin}m${totalRemS > 0 ? ` ${totalRemS}s` : ''}` : `${totalRemS}s`
@@ -2285,6 +2529,22 @@ export class MotionPartyApp {
         </div>
 
         <div class="panel">
+          <div class="row" style="margin-bottom:10px;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);gap:10px;">
+            <strong>Random Games per Match (Odd):</strong>
+            <div class="seg-group" role="group" aria-label="Random games per match">
+              ${[1, 3, 5, 7, 9, 11]
+                .map(
+                  (n) =>
+                    `<button class="seg-btn" type="button" data-tgpm="${n}" aria-pressed="${gamesPerMatch === n}" ${n > maxOdd ? 'disabled' : ''}>${n}</button>`,
+                )
+                .join('')}
+            </div>
+            <label class="row" style="gap:6px;">
+              <input type="number" min="1" max="${Math.max(1, maxOdd)}" step="2" value="${Math.max(1, gamesPerMatch)}" data-tgpm-input aria-label="Odd number of random games per match" style="width:68px;padding:6px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--border);text-align:center;" ${selCount === 0 ? 'disabled' : ''} />
+              <span style="font-size:13px;color:var(--muted);">odd only · always decides a winner</span>
+            </label>
+          </div>
+
           <div class="row" style="margin-bottom:12px;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
             <strong>Time per Game:</strong>
             <div class="seg-group" role="group" aria-label="Time per game in seconds">
@@ -2300,16 +2560,12 @@ export class MotionPartyApp {
               <span>s</span>
             </label>
             <span class="pill tabular" style="color:var(--p1);border-color:var(--p1);">
-              ${selCount === 0 ? 'Select at least 1 game' : `= ${totalFmt} per match (×${selCount})`}
+              ${selCount === 0 ? 'Select at least 1 game' : `= ${totalFmt} per match (${gamesPerMatch}×${perGameS}s)`}
             </span>
-            <label class="toggle-label" style="margin-left:auto;">
-              <input type="checkbox" data-cshuffle ${this.circuitShuffle ? 'checked' : ''} />
-              Shuffle game order
-            </label>
           </div>
 
           <div class="row-between" style="margin-bottom:8px;">
-            <strong>Games Included per Match (${selCount} / ${GAME_ORDER.length})</strong>
+            <strong>Eligible Game Pool (${selCount} / ${GAME_ORDER.length})</strong>
             <div class="row">
               <button class="btn" type="button" data-csel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">Select All</button>
               <button class="btn" type="button" data-csel="none" style="min-height:34px;padding:4px 12px;font-size:13px;">Clear</button>
@@ -2335,16 +2591,22 @@ export class MotionPartyApp {
                 ).join('')}
               </div>
             </div>
-            <label class="toggle-label">
-              <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
-              Low Impact (no jumps or kicks)
-            </label>
+            <div class="row" style="gap:14px;">
+              <label class="toggle-label">
+                <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
+                Warm-Up Practice (try move, then raise hands to start)
+              </label>
+              <label class="toggle-label">
+                <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+                Low Impact (no jumps or kicks)
+              </label>
+            </div>
           </div>
         </div>
 
         <div class="row-between">
           <span style="color:var(--muted);font-size:14px;">
-            Each match plays ${selCount} selected ${selCount === 1 ? 'game' : 'games'} at ${perGameS} s each (${totalFmt} total, Sudden Death if tied).
+            Each match draws <strong>${gamesPerMatch} random ${gamesPerMatch === 1 ? 'game' : 'games'}</strong> from your ${selCount}-game pool at ${perGameS} s each (${totalFmt} total, Sudden Death if tied).
           </span>
           <button class="btn btn-primary" data-autofocus data-act="gen-bracket" ${canStart ? '' : 'disabled'}>Generate Bracket & Start Tournament</button>
         </div>
@@ -2371,6 +2633,17 @@ export class MotionPartyApp {
         this.renderUI()
       }),
     )
+    wrap.querySelectorAll<HTMLElement>('[data-tgpm]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.tournamentGamesPerMatch = toOdd(Number(b.dataset.tgpm))
+        this.renderUI()
+      }),
+    )
+    wrap.querySelector<HTMLInputElement>('[data-tgpm-input]')?.addEventListener('change', (e) => {
+      const v = Number((e.target as HTMLInputElement).value) || 3
+      this.tournamentGamesPerMatch = toOdd(v)
+      this.renderUI()
+    })
     wrap.querySelectorAll<HTMLElement>('[data-tsec]').forEach((b) =>
       b.addEventListener('click', () => {
         this.tournamentPerGameSec = Math.max(CIRCUIT_MIN_PER_GAME_S, Number(b.dataset.tsec))
@@ -2408,6 +2681,9 @@ export class MotionPartyApp {
         this.renderUI()
       }),
     )
+    wrap.querySelector<HTMLInputElement>('[data-toggle="practiceBeforeGame"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ practiceBeforeGame: (e.target as HTMLInputElement).checked })
+    })
     wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
     })
@@ -2419,11 +2695,11 @@ export class MotionPartyApp {
       this.playerCount = 2
       this.tournament = createTournament(
         this.tournamentNames,
-        chosen.length,
+        gamesPerMatch,
         this.settings.difficulty,
         this.settings.lowImpact,
         undefined,
-        { selectedGames: chosen, perGameMs: perGameS * 1000, shuffleGames: this.circuitShuffle },
+        { selectedGames: chosen, perGameMs: perGameS * 1000, shuffleGames: true },
       )
       this.go('tournament-bracket')
     })
@@ -2659,6 +2935,7 @@ export class MotionPartyApp {
                 <button class="btn btn-primary" data-autofocus data-act="enable-cam" ${this.loadingModel ? 'disabled' : ''}>
                   ${this.loadingModel ? 'Getting camera ready…' : this.cameraError ? 'Retry Camera' : 'Enable Camera'}
                 </button>
+                <button class="btn" data-act="how">How to Play</button>
                 <button class="btn" data-act="back">Back</button>
                 ${
                   __TEST_MODE_ALLOWED__
@@ -2693,6 +2970,7 @@ export class MotionPartyApp {
     overlay.querySelector('[data-act="enable-cam"]')?.addEventListener('click', () => void this.startLiveCamera())
     overlay.querySelector('[data-act="synth"]')?.addEventListener('click', () => void this.enableSyntheticTestMode())
     overlay.querySelector('[data-act="go-cal"]')?.addEventListener('click', () => this.startCalibration())
+    overlay.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
     overlay.querySelectorAll('[data-act="back"]').forEach((b) =>
       b.addEventListener('click', () => this.go(this.isOnline ? 'online-lobby' : 'choose')),
     )
@@ -2716,21 +2994,30 @@ export class MotionPartyApp {
     overlay.innerHTML = `
       <div class="lane-error-row" style="grid-template-columns:1fr;max-width:620px;">
         <div class="lane-alert ${activeLane === 'P1' ? 'p1' : 'p2'}" data-cal="active">
-          ${this.calStage === 'wait-hand' ? `${name}: Raise one hand above shoulder to calibrate next` : `${name}: Stand relaxed (1.5 s)`}
+          ${
+            this.calStage === 'spot-lock'
+              ? this.spotLockState?.message ?? 'Step onto your spots, then raise your hand to confirm'
+              : this.calStage === 'wait-hand'
+                ? `${name}: Raise one hand above shoulder to calibrate next`
+                : `${name}: Stand relaxed (1.5 s)`
+          }
         </div>
       </div>
       <div></div>
       ${this.buildZoomRailHtml()}
       <div class="stage-bottom-bar">
         <span>${
-          this.settings.smallRoom
-            ? 'Small Room Mode: fit head & hips (ankles optional) & hold still for the beeps.'
-            : 'Hands-free calibration: match the example avatar & hold still for the beeps.'
+          this.calStage === 'spot-lock'
+            ? 'Step 0: Find your center & safe spacing, then raise a hand to lock your spots.'
+            : this.settings.smallRoom
+              ? 'Small Room Mode: fit head & hips (ankles optional) & hold still for the beeps.'
+              : 'Hands-free calibration: match the example avatar & hold still for the beeps.'
         }</span>
         <label class="toggle-label" style="font-size:13px;">
           <input type="checkbox" data-cal-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
           Small Room
         </label>
+        ${this.calStage === 'spot-lock' ? `<button class="btn btn-primary" data-autofocus data-act="confirm-spots">Confirm Spots Now</button>` : ''}
         ${this.calStage === 'wait-hand' ? `<button class="btn btn-primary" data-autofocus data-act="start-next-cal">Start ${name} Now</button>` : ''}
         <button class="btn" data-act="restart-cal">Reset</button>
         <button class="btn" data-act="back">Back</button>
@@ -2740,6 +3027,9 @@ export class MotionPartyApp {
     overlay.querySelector<HTMLInputElement>('[data-cal-toggle="smallRoom"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ smallRoom: (e.target as HTMLInputElement).checked })
       this.startCalibration(true)
+    })
+    overlay.querySelector('[data-act="confirm-spots"]')?.addEventListener('click', () => {
+      this.confirmSpotLockAndBeginCalibration()
     })
     overlay.querySelector('[data-act="start-next-cal"]')?.addEventListener('click', () => {
       this.calStage = 'calibrating'
@@ -2761,17 +3051,17 @@ export class MotionPartyApp {
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
       <div class="lane-error-row" style="${this.isSolo ? 'grid-template-columns:1fr;max-width:560px;' : ''}">
-        <div class="lane-alert p1">P1 Practice: ${this.practiceDone.P1 ? 'Done ✓' : g.practicePrompt}</div>
-        ${this.isSolo ? '' : `<div class="lane-alert p2">P2 Practice: ${this.practiceDone.P2 ? 'Done ✓' : g.practicePrompt}</div>`}
+        <div class="lane-alert p1">P1 Practice: ${this.practiceDone.P1 ? 'Done ✓ — Raise hand when ready!' : g.practicePrompt}</div>
+        ${this.isSolo ? '' : `<div class="lane-alert p2">P2 Practice: ${this.practiceDone.P2 ? 'Done ✓ — Raise hand when ready!' : g.practicePrompt}</div>`}
       </div>
       <div></div>
       <div class="stage-bottom-bar">
-        <span><strong>${g.title}</strong> — Try the move! No points counted yet.</span>
-        <button class="btn btn-primary" data-autofocus data-act="skip">${readyToProceed ? 'Continue to Arena' : 'Skip Practice'}</button>
+        <span><strong>WARM-UP PRACTICE: ${g.title}</strong> — Try the move (no points counted), then <strong>${this.isSolo ? 'raise your hand' : 'both raise a hand'}</strong> when ready!</span>
+        <button class="btn btn-primary" data-autofocus data-act="skip">${readyToProceed ? 'Start Match Now' : 'Skip Practice'}</button>
         <button class="btn" data-act="recal">Recalibrate</button>
       </div>
     `
-    overlay.querySelector('[data-act="skip"]')?.addEventListener('click', () => this.enterReady())
+    overlay.querySelector('[data-act="skip"]')?.addEventListener('click', () => this.startMatch(this.copycatSwapStarter))
     overlay.querySelector('[data-act="recal"]')?.addEventListener('click', () => this.startCalibration())
     this.uiLayer.append(overlay)
   }
@@ -2810,7 +3100,12 @@ export class MotionPartyApp {
     })
     overlay.querySelector('[data-act="skip-intro"]')?.addEventListener('click', () => {
       if (this.introWaitForHand) {
-        this.manualStartReady()
+        const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+        if (this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key) {
+          this.enterPracticeOrReady()
+        } else {
+          this.manualStartReady()
+        }
       } else {
         this.finishIntro()
       }
@@ -3079,6 +3374,18 @@ export class MotionPartyApp {
               : ''
           }
 
+          ${
+            !this.isOnline
+              ? `<div style="margin:14px auto 4px;max-width:460px;padding:10px 14px;border-radius:12px;background:rgba(52,211,153,0.12);border:1.5px solid rgba(52,211,153,0.55);text-align:center;">
+                  <div style="font-size:14px;font-weight:800;color:#34d399;margin-bottom:6px;">
+                    ✋ Raise a hand to play another circuit hands-free
+                  </div>
+                  <div style="height:7px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
+                    <div data-circuit-hand-bar style="height:100%;width:0%;background:#34d399;transition:width 60ms linear;"></div>
+                  </div>
+                </div>`
+              : ''
+          }
           <div class="row" style="justify-content:center;margin-top:16px;">
             ${
               this.isOnline
@@ -3156,9 +3463,45 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="next-circuit"]')?.addEventListener('click', advanceCircuitNow)
     if (inCircuit && this.circuit && (!this.isOnline || this.onlineRole === 'host')) {
       this.circuitAutoNextSec = 5
+      this.circuitScreenEnteredMs = clock.now()
+      this.circuitGestureHoldMs = 0
+      this.circuitAdvanceFn = advanceCircuitNow
       const nextGameTitle = circuitDone
         ? ''
         : GAMES[this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]].title
+
+      // Inject live hands-free gesture pill right inside the result panel
+      const panelEl = wrap.querySelector('.panel')
+      if (panelEl) {
+        const handPill = document.createElement('div')
+        handPill.style.cssText =
+          'margin:10px auto 4px;max-width:460px;padding:8px 14px;border-radius:12px;background:rgba(34,229,255,0.1);border:1.5px solid rgba(34,229,255,0.5);text-align:center;'
+        handPill.innerHTML = `
+          <div style="font-size:13px;font-weight:800;color:var(--p1);margin-bottom:5px;">
+            ✋ Hands-free: raise a hand to continue now
+          </div>
+          <div style="height:6px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
+            <div data-circuit-hand-bar style="height:100%;width:0%;background:var(--p1);transition:width 60ms linear;"></div>
+          </div>
+        `
+        panelEl.insertBefore(handPill, panelEl.lastElementChild)
+      }
+
+      // Announce winner & next game via voice
+      const gTitle = GAMES[this.selectedGame].title
+      const winVoice = pureSolo
+        ? `${gTitle} complete!`
+        : res.winner === 'P1'
+          ? `${this.isSolo ? 'Player 1' : this.playerNameForLane('P1')} wins ${gTitle}!`
+          : res.winner === 'P2'
+            ? `${this.isSolo ? 'Computer' : this.playerNameForLane('P2')} wins ${gTitle}!`
+            : `${gTitle} ends in a draw!`
+      this.audio.speak(
+        circuitDone
+          ? `${winVoice} Showing Circuit Champions in 5 seconds, or raise a hand now!`
+          : `${winVoice} Next up: ${nextGameTitle} in 5 seconds, or raise a hand now!`,
+      )
+
       this.circuitAutoNextTimer = window.setInterval(() => {
         this.circuitAutoNextSec -= 1
         const cdEl = wrap.querySelector('[data-circuit-countdown]')
@@ -3233,6 +3576,18 @@ export class MotionPartyApp {
                 .join('')}
             </tbody>
           </table>
+          ${
+            !this.isOnline
+              ? `<div style="margin:14px auto 4px;max-width:460px;padding:10px 14px;border-radius:12px;background:rgba(52,211,153,0.12);border:1.5px solid rgba(52,211,153,0.55);text-align:center;">
+                  <div style="font-size:14px;font-weight:800;color:#34d399;margin-bottom:6px;">
+                    ✋ Raise a hand to play another circuit hands-free
+                  </div>
+                  <div style="height:7px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
+                    <div data-circuit-hand-bar style="height:100%;width:0%;background:#34d399;transition:width 60ms linear;"></div>
+                  </div>
+                </div>`
+              : ''
+          }
           <div class="row" style="justify-content:center;margin-top:16px;">
             ${
               this.isOnline
@@ -3246,12 +3601,21 @@ export class MotionPartyApp {
         </div>
       </div>
     `
-    wrap.querySelector('[data-act="new-circuit"]')?.addEventListener('click', () => {
+    const restartCircuitNow = () => {
       const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
       this.circuit = createCircuit(this.settings.difficulty, this.settings.lowImpact, this.circuitDurationMin, this.circuitShuffle, undefined, chosen.length ? chosen : GAME_ORDER)
       this.selectedGame = this.circuit.games[0]
-      this.enterIntro('auto')
-    })
+      this.enterIntro(this.hasCalibrations ? 'ready' : 'auto')
+    }
+    wrap.querySelector('[data-act="new-circuit"]')?.addEventListener('click', restartCircuitNow)
+    if (!this.isOnline) {
+      this.circuitScreenEnteredMs = clock.now()
+      this.circuitGestureHoldMs = 0
+      this.circuitAdvanceFn = restartCircuitNow
+      this.audio.speak(
+        `${title} Final score ${p1Title} ${this.circuit.standings.P1} to ${this.circuit.standings.P2} ${p2Title}. Raise your hand to play another circuit!`,
+      )
+    }
     wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
     wrap.querySelector('[data-act="online-lobby"]')?.addEventListener('click', () => {
       if (this.onlineRole === 'host') this.onlinePeer?.sendControl({ type: 'back-to-lobby' })
@@ -3327,7 +3691,7 @@ export class MotionPartyApp {
           </div>
           <div class="row-between" style="margin-bottom:12px;">
             <label class="toggle-label"><input type="checkbox" data-set="muted" ${s.muted ? 'checked' : ''} /> Mute All Audio</label>
-            <div></div>
+            <label class="toggle-label"><input type="checkbox" data-set="practiceBeforeGame" ${s.practiceBeforeGame ? 'checked' : ''} /> Warm-Up Practice before each game</label>
           </div>
           <div style="margin-bottom:12px;">
             <label style="display:block;margin-bottom:4px;">Music Volume: <span class="tabular">${Math.round(s.musicVolume * 100)}%</span></label>
@@ -3466,14 +3830,18 @@ export class MotionPartyApp {
     soloMode: SoloMode
     difficulty: Difficulty
     lowImpact: boolean
-    smallRoom: boolean
+    cameraProfile: CameraProfile
   }) {
     this.playMode = 'quick'
     this.circuit = null
     this.playerCount = opts.players
     this.soloMode = opts.soloMode
     this.selectedGame = opts.gameId
-    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact, smallRoom: opts.smallRoom })
+    this.settingsStore.update({
+      difficulty: opts.difficulty,
+      lowImpact: opts.lowImpact,
+      ...profileToSettingsPatch(opts.cameraProfile),
+    })
     const startNow = () => {
       this.autoCalibrateSynthetic()
       this.enterIntro('ready')
@@ -3490,17 +3858,83 @@ export class MotionPartyApp {
     soloMode: SoloMode
     difficulty: Difficulty
     lowImpact: boolean
+    cameraProfile: CameraProfile
   }) {
     this.playMode = 'circuit'
     this.playerCount = opts.players
     this.soloMode = opts.soloMode
-    this.settingsStore.update({ difficulty: opts.difficulty, lowImpact: opts.lowImpact })
+    this.settingsStore.update({
+      difficulty: opts.difficulty,
+      lowImpact: opts.lowImpact,
+      ...profileToSettingsPatch(opts.cameraProfile),
+    })
     const sampleGames: GameId[] = ['laser-dodge', 'punch-lines', 'pose-memory']
     this.circuit = createCircuit(opts.difficulty, opts.lowImpact, 2, false, undefined, sampleGames)
     this.selectedGame = this.circuit.games[0]
     const startNow = () => {
       this.autoCalibrateSynthetic()
       this.enterIntro('ready')
+    }
+    if (!this.synthetic) {
+      void this.enableSyntheticTestMode().then(startNow)
+    } else {
+      startNow()
+    }
+  }
+
+  enterSimulatedCalibration(opts: {
+    players: PlayerCount
+    soloMode: SoloMode
+    cameraProfile: CameraProfile
+  }) {
+    this.playMode = 'quick'
+    this.circuit = null
+    this.playerCount = opts.players
+    this.soloMode = opts.soloMode
+    this.settingsStore.update(profileToSettingsPatch(opts.cameraProfile))
+    const startNow = () => {
+      if (this.synthetic) {
+        this.synthetic.centerSolo = this.isPureSolo
+        this.synthetic.setAction('P1', 'relaxed')
+        this.synthetic.setAction('P2', 'relaxed')
+      }
+      this.startCalibration(true)
+    }
+    if (!this.synthetic) {
+      void this.enableSyntheticTestMode().then(startNow)
+    } else {
+      startNow()
+    }
+  }
+
+  enterSimulatedTournament(opts: {
+    difficulty: Difficulty
+    lowImpact: boolean
+    cameraProfile: CameraProfile
+  }) {
+    this.playMode = 'tournament'
+    this.playerCount = 2
+    this.calibratedByName.clear()
+    this.tournamentNames = ['Alex', 'Sam', 'Jordan', 'Taylor']
+    this.tournamentGamesPerMatch = 3
+    this.tournamentPerGameSec = 30
+    this.settingsStore.update({
+      difficulty: opts.difficulty,
+      lowImpact: opts.lowImpact,
+      ...profileToSettingsPatch(opts.cameraProfile),
+    })
+    const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
+    this.tournament = createTournament(
+      this.tournamentNames,
+      3,
+      opts.difficulty,
+      opts.lowImpact,
+      undefined,
+      { selectedGames: chosen.length ? chosen : GAME_ORDER, perGameMs: 30_000, shuffleGames: true },
+    )
+    const startNow = () => {
+      this.autoCalibrateSynthetic()
+      this.go('tournament-bracket')
     }
     if (!this.synthetic) {
       void this.enableSyntheticTestMode().then(startNow)
@@ -3555,6 +3989,9 @@ export class MotionPartyApp {
       if (this.playMode === 'circuit' && this.circuit) {
         this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
       }
+      if (this.playMode === 'tournament' && this.tournament) {
+        this.tournament = recordTournamentGame(this.tournament, this.engine.result)
+      }
       this.go('result')
     }
   }
@@ -3564,8 +4001,10 @@ export class MotionPartyApp {
   }
 
   getSimSnapshot() {
+    const activeCalLane = this.calQueue[0] ?? 'P1'
     return {
       screen: this.screen,
+      playMode: this.playMode,
       selectedGame: this.selectedGame,
       playerCount: this.playerCount,
       soloMode: this.soloMode,
@@ -3573,6 +4012,9 @@ export class MotionPartyApp {
       matchTimeMs: this.engine?.timeMs ?? 0,
       gameState: this.engine?.state ?? null,
       calibrations: this.calibrations,
+      calStage: this.calStage,
+      calLane: activeCalLane,
+      calPhase: this.calibrators[activeCalLane].phase,
       bestScore: this.highScores.get(this.selectedGame),
     }
   }

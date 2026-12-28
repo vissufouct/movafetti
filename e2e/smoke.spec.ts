@@ -95,7 +95,7 @@ test('A03 & A05: synthetic test mode badge, rotate-pause, pause/restart/exit hyg
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
   // Calibration now goes straight into arena (HAND UP TO START) without blocking on Practice!
   await page.waitForTimeout(1000)
-  await page.getByRole('button', { name: 'Start Match' }).click()
+  await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
   // Wait for 3-2-1 countdown to enter play
   await page.waitForFunction(
     () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().screen === 'play',
@@ -169,13 +169,14 @@ test('A12 & A13: complete full 6-game Party Circuit without reload under Mute + 
   await page.getByRole('button', { name: /Continue to Calibration|Skip to Arena/ }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
 
-  // Play all 6 games in circuit order without reload (hands-free: big How-to-Play card with Hand-Up countdown!)
+  // Play all 6 games in circuit order without reload (hands-free: How-to-Play -> Warm-Up Practice -> Play!)
   for (let i = 0; i < 6; i++) {
     await page.waitForTimeout(900)
     if (i > 0) {
       await page.getByRole('button', { name: /Start Countdown Now/ }).click()
+      await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
     } else {
-      await page.getByRole('button', { name: 'Start Match' }).click()
+      await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
     }
     await page.waitForFunction(
       () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().screen === 'play',
@@ -212,7 +213,7 @@ test('1-Player Solo mode + Avatar Brawl + animated intro before calibration + HA
   await page.getByRole('button', { name: 'Continue to Calibration' }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
   await page.waitForTimeout(900)
-  await page.getByRole('button', { name: 'Start Match' }).click()
+  await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
   await page.waitForFunction(
     () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().screen === 'play',
     undefined,
@@ -247,7 +248,7 @@ test('absent camera error and slow tracking stability', async ({ page }) => {
     api.setThrottleMs(200)
     api.autoCalibrate()
   })
-  await expect(page.getByRole('button', { name: 'Start Match' })).toBeVisible()
+  await expect(page.getByRole('button', { name: /Start Match|Skip Practice/ })).toBeVisible()
 })
 
 test('simulator is hidden on / and active on /simulator for both 1P and 2P', async ({ page }) => {

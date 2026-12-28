@@ -770,6 +770,7 @@ export class CameraSpaceLab {
           : ''
       }
       <button class="btn" style="min-height:34px;padding:4px 12px;" data-lab="snap" ${camOn ? '' : 'disabled'}>📸 Log Sample</button>
+      <a class="btn" href="./train" style="min-height:34px;padding:4px 10px;text-decoration:none;border-color:${VIOLET};color:${VIOLET};">🎓 Train</a>
       <a class="btn" href="./" style="min-height:34px;padding:4px 10px;text-decoration:none;margin-left:auto;">← App</a>
     `
 
