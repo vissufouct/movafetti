@@ -1,4 +1,5 @@
 import type { Difficulty } from './types'
+import { setLanguage, type Language } from './i18n'
 
 export type PoseModelVariant = 'lite' | 'full'
 export type ProviderMode = 'full-frame' | 'split-crop'
@@ -77,6 +78,8 @@ export type Settings = {
   tallFrame: boolean
   /** Warm-Up Practice: let players try the game's movement before each match, then raise hands when ready. */
   practiceBeforeGame: boolean
+  /** Interface & voice cue language ('en' | 'pt'). */
+  language: Language
   modelVariant: PoseModelVariant
   providerMode: ProviderMode
 }
@@ -95,6 +98,7 @@ export const DEFAULT_SETTINGS: Settings = {
   smallRoom: true,
   tallFrame: false,
   practiceBeforeGame: true,
+  language: 'en',
   modelVariant: 'full',
   providerMode: 'full-frame',
 }
@@ -126,6 +130,7 @@ function clampSettings(raw: Partial<Settings>): Settings {
     smallRoom: Boolean(raw.smallRoom ?? DEFAULT_SETTINGS.smallRoom),
     tallFrame: Boolean(raw.tallFrame ?? DEFAULT_SETTINGS.tallFrame),
     practiceBeforeGame: Boolean(raw.practiceBeforeGame ?? DEFAULT_SETTINGS.practiceBeforeGame),
+    language: raw.language === 'pt' ? 'pt' : 'en',
     modelVariant: raw.modelVariant === 'lite' ? 'lite' : 'full',
     providerMode: raw.providerMode === 'split-crop' ? 'split-crop' : 'full-frame',
   }
@@ -141,6 +146,7 @@ export class SettingsStore {
 
   constructor() {
     this.value = this.load()
+    setLanguage(this.value.language)
   }
 
   private load(): Settings {
@@ -169,6 +175,7 @@ export class SettingsStore {
 
   update(patch: Partial<Settings>): Settings {
     this.value = clampSettings({ ...this.value, ...patch })
+    setLanguage(this.value.language)
     this.save()
     for (const fn of this.listeners) fn(this.value)
     return this.value
@@ -176,6 +183,7 @@ export class SettingsStore {
 
   reset(): Settings {
     this.value = { ...DEFAULT_SETTINGS }
+    setLanguage(this.value.language)
     try {
       if (typeof localStorage !== 'undefined') localStorage.removeItem(STORAGE_KEY)
     } catch {

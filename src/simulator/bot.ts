@@ -155,8 +155,11 @@ export function computeSimCommand(
       const st = state as LavaState
       if (st.phase === 'warn' || st.phase === 'erupt') {
         const elapsed = st.timeMs - st.phaseStartMs + (st.phase === 'erupt' ? 850 : 0)
-        const react = skill === 'good' ? (lane === 'P1' ? 360 : 480) : 780
+        const react = skill === 'good' ? (lane === 'P1' ? 320 : 440) : 720
         if (elapsed >= react) {
+          const z = st.lanes[lane].circleZone
+          if (z === 0) return { action: 'step-right' }
+          if (z === 2) return { action: 'step-left' }
           const v = (st.round + (lane === 'P1' ? 0 : 1)) % 3
           return { action: v === 0 ? 'step-left' : v === 1 ? 'step-right' : 'jump' }
         }

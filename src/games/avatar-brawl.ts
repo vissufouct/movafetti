@@ -7,36 +7,42 @@ import { LANES, other } from '../core/types'
 export const BRAWL_TUNING = {
   durationMs: 60_000,
   maxHp: 100,
-  arenaMinX: 1.0,
-  arenaMaxX: 15.0,
-  startP1X: 5.2,
-  startP2X: 10.8,
-  minSpacing: 1.5,
+  arenaMinX: 2.2,
+  arenaMaxX: 13.8,
+  arenaCenterX: 8.0,
+  startP1X: 5.8,
+  startP2X: 10.2,
+  minSpacing: 1.6,
+  /** Target close-combat spacing: avatars continuously walk toward each other until within this gap. */
+  engageSpacing: 2.1,
   /** Movement sensitivity: horizontal hip offset u maps to avatar velocity (arena units/s). */
-  moveDeadzoneU: 0.12,
-  moveSpeed: 3.2,
-  /** Attack-driven forward momentum vs idle retreat speed (arena units/s). */
-  advanceSpeed: 4.2,
-  retreatSpeed: 2.6,
-  aggressionDecayPerS: 0.34,
-  retreatAfterIdleMs: 900,
-  strikeSurgePunch: 0.55,
-  strikeSurgeKick: 0.72,
-  strikeSurgeSpecial: 0.9,
+  moveDeadzoneU: 0.14,
+  moveSpeed: 2.6,
+  /** Continuous walk-in speed toward opponent + attack-driven forward surge (arena units/s). */
+  approachSpeed: 2.1,
+  advanceSpeed: 2.4,
+  /** Gentle elastic centering force so the brawl stays mostly in the middle area while still allowing terrain push. */
+  centerPullPerS: 0.28,
+  aggressionDecayPerS: 0.42,
+  strikeSurgePunch: 0.28,
+  strikeSurgeKick: 0.38,
+  strikeSurgeSpecial: 0.55,
   punchDmg: { easy: 8, standard: 10, expert: 13 } as Record<Difficulty, number>,
   kickDmg: { easy: 11, standard: 14, expert: 18 } as Record<Difficulty, number>,
   specialDmg: 22,
   punchRange: 3.0,
   kickRange: 3.5,
   specialRange: 5.2,
-  punchCooldownMs: 420,
-  kickCooldownMs: 620,
-  specialCooldownMs: 1100,
-  attackAnimMs: 260,
+  punchCooldownMs: 250,
+  kickCooldownMs: 400,
+  specialCooldownMs: 950,
+  attackAnimMs: 220,
   blockReduction: 0.75,
-  knockbackPunch: 0.7,
-  knockbackKick: 1.1,
-  knockbackSpecial: 1.8,
+  knockbackPunch: 0.85,
+  knockbackKick: 1.25,
+  knockbackSpecial: 1.9,
+  /** Small forward follow-up step for the attacker on a landed unblocked hit to claim terrain. */
+  terrainClaimOnHit: 0.25,
   specialCost: 50,
 }
 
@@ -68,10 +74,12 @@ export type FighterState = {
   blocks: number
   combo: number
   bestCombo: number
-  /** Edge triggers so holding a pose doesn't spam attacks. */
-  punchArmed: boolean
+  /** Independent edge triggers per hand/foot so rapid 1-2 jabs fire cleanly left-right-left-right. */
+  lPunchArmed: boolean
+  rPunchArmed: boolean
   kickArmed: boolean
   specialArmed: boolean
+  punchHand: 'left' | 'right'
   /** Attack momentum (0..1): increases with punches/kicks -> advances forward; decays -> retreats backward. */
   aggression: number
   lastStrikeMs: number
@@ -109,9 +117,11 @@ const freshFighter = (lane: Lane): FighterState => ({
   blocks: 0,
   combo: 0,
   bestCombo: 0,
-  punchArmed: true,
+  lPunchArmed: true,
+  rPunchArmed: true,
   kickArmed: true,
   specialArmed: true,
+  punchHand: 'right',
   aggression: 0.3,
   lastStrikeMs: -Infinity,
   pose: { lean: 0, lHandX: -0.2, lHandY: 0.62, rHandX: 0.2, rHandY: 0.62, lFootY: 0, rFootY: 0, crouch: 0 },
@@ -177,15 +187,20 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
         f.move = 'idle'
       }
 
-      // Smoothly decay attack momentum: high aggression -> push forward; slowing down -> retreat backward!
+      // Smoothly decay attack momentum while continuously closing distance toward the opponent
       f.aggression = Math.max(0, f.aggression - BRAWL_TUNING.aggressionDecayPerS * dtS)
+      const opp = fighters[other(lane)]
+      const curGap = Math.abs(opp.x - f.x)
       if (f.move !== 'hitstun' && !f.blocking) {
+        // Always walk toward each other until in close-combat spacing
+        if (curGap > BRAWL_TUNING.engageSpacing) {
+          const closeStep = Math.min((curGap - BRAWL_TUNING.engageSpacing) * 0.5 + 0.05, BRAWL_TUNING.approachSpeed * dtS)
+          f.x = clamp(f.x + f.facing * closeStep, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
+        }
+        // Extra forward pressure when actively landing/throwing punches & kicks
         if (f.aggression > 0.32) {
           const pushFrac = clamp((f.aggression - 0.32) / 0.68, 0, 1)
           f.x = clamp(f.x + f.facing * pushFrac * BRAWL_TUNING.advanceSpeed * dtS, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
-        } else if (f.aggression < 0.2 && timeMs - f.lastStrikeMs >= BRAWL_TUNING.retreatAfterIdleMs) {
-          const backFrac = clamp((0.2 - f.aggression) / 0.2, 0.25, 1)
-          f.x = clamp(f.x - f.facing * backFrac * BRAWL_TUNING.retreatSpeed * dtS, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
         }
       }
 
@@ -233,7 +248,6 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
       const dir = f.facing
       const lReach = j.lWrist.ok ? toLocal(cal, j.lWrist).u * dir : 0
       const rReach = j.rWrist.ok ? toLocal(cal, j.rWrist).u * dir : 0
-      const maxHandReach = Math.max(lReach, rReach)
       const bothHandsForward = lReach >= 0.24 && rReach >= 0.24
 
       const lFootLift = j.lAnkle.ok ? toLocal(cal, j.lAnkle).v : 0
@@ -242,8 +256,9 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
       const highHands =
         j.lWrist.ok && j.rWrist.ok && toLocal(cal, j.lWrist).v > 1.0 && toLocal(cal, j.rWrist).v > 1.0
 
-      // Rearm when limbs retract
-      if (maxHandReach < 0.18) f.punchArmed = true
+      // Independent rearm per hand so frantic 1-2 boxing combos never get swallowed
+      if (lReach < 0.19) f.lPunchArmed = true
+      if (rReach < 0.19) f.rPunchArmed = true
       if (!bothHandsForward) f.specialArmed = true
       if (prev.config.lowImpact ? !highHands : maxFootLift < 0.12) f.kickArmed = true
 
@@ -259,7 +274,7 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           f.x = clamp(f.x + f.facing * BRAWL_TUNING.strikeSurgeSpecial, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
           triggeredAttacks.push({ lane, move: 'special' })
           events.push({ type: 'attack', lane, move: 'special' })
-        } else if ((prev.config.lowImpact ? highHands : maxFootLift >= 0.2) && f.kickArmed) {
+        } else if ((prev.config.lowImpact ? highHands : maxFootLift >= 0.19) && f.kickArmed) {
           f.kickArmed = false
           f.move = 'kick'
           f.moveUntilMs = timeMs + BRAWL_TUNING.attackAnimMs
@@ -269,8 +284,11 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           f.x = clamp(f.x + f.facing * BRAWL_TUNING.strikeSurgeKick, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
           triggeredAttacks.push({ lane, move: 'kick' })
           events.push({ type: 'attack', lane, move: 'kick' })
-        } else if (maxHandReach >= 0.28 && f.punchArmed) {
-          f.punchArmed = false
+        } else if ((lReach >= 0.24 && f.lPunchArmed) || (rReach >= 0.24 && f.rPunchArmed)) {
+          const useLeft = lReach >= 0.24 && f.lPunchArmed && (!(rReach >= 0.24 && f.rPunchArmed) || lReach >= rReach)
+          if (useLeft) f.lPunchArmed = false
+          else f.rPunchArmed = false
+          f.punchHand = useLeft ? 'left' : 'right'
           f.move = 'punch'
           f.moveUntilMs = timeMs + BRAWL_TUNING.attackAnimMs
           f.cooldownUntilMs = timeMs + BRAWL_TUNING.punchCooldownMs
@@ -340,10 +358,24 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
               ? BRAWL_TUNING.knockbackKick
               : BRAWL_TUNING.knockbackPunch) * (blocked ? 0.35 : 1)
         d.x = clamp(d.x + a.facing * kb, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
+        if (!blocked) {
+          // Attacker claims a bit of terrain on each clean hit while knocking defender back
+          a.x = clamp(a.x + a.facing * BRAWL_TUNING.terrainClaimOnHit, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
+        }
         const sparkX = (a.x + d.x) / 2
         lastSpark = { x: sparkX, y: 3.4, color: atk.lane === 'P1' ? '#22e5ff' : '#ff8a1f', atMs: timeMs, blocked }
         events.push({ type: 'hit', attacker: atk.lane, defender: defLane, move: atk.move, damage: dmg, blocked, x: sparkX })
       }
+    }
+
+    // Gentle elastic pull toward the middle of the arena so the fight stays mostly in the center
+    // while still letting the player who lands more hits push the clash onto the opponent's side.
+    const clashMid = (fighters.P1.x + fighters.P2.x) / 2
+    const driftFromCenter = clashMid - BRAWL_TUNING.arenaCenterX
+    if (Math.abs(driftFromCenter) > 0.35) {
+      const pull = -driftFromCenter * BRAWL_TUNING.centerPullPerS * dtS
+      fighters.P1.x = clamp(fighters.P1.x + pull, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX - BRAWL_TUNING.minSpacing)
+      fighters.P2.x = clamp(fighters.P2.x + pull, BRAWL_TUNING.arenaMinX + BRAWL_TUNING.minSpacing, BRAWL_TUNING.arenaMaxX)
     }
 
     // Check K.O. or 60 s timer

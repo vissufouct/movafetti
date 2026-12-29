@@ -90,6 +90,7 @@ export class SimulatorStudio {
   private lowImpact = false
   private cameraProfile: CameraProfile = 'small-room'
   private humanMotion = true
+  private showcaseAutoNext = false
   private autoBot: Record<Lane, boolean> = { P1: true, P2: true }
   private botNextThinkMs: Record<Lane, number> = { P1: 0, P2: 0 }
   private introSeenAtMs: number | null = null
@@ -255,6 +256,13 @@ export class SimulatorStudio {
         this.resultSeenAtMs = null
         if (this.autoBot.P1) synth.setAction('P1', 'ready')
         if (snap.playerCount === 2 && this.autoBot.P2) synth.setAction('P2', 'ready')
+      } else if (snap.screen === 'result' && this.showcaseAutoNext) {
+        // Watch All showcase mode: let the Result screen show briefly, then auto-advance to the next game
+        const now = clock.now()
+        if (this.resultSeenAtMs === null) this.resultSeenAtMs = now
+        if (now - this.resultSeenAtMs >= 2400) {
+          this.stepGame(1)
+        }
       } else if (snap.screen === 'result' && snap.playMode === 'circuit') {
         // Test hands-free Circuit raise-hand fast-forward on Result screen
         const now = clock.now()
@@ -272,9 +280,15 @@ export class SimulatorStudio {
         const now = clock.now()
         const driveLane = (lane: Lane, skill: 'good' | 'casual') => {
           if (this.humanMotion && now < this.botNextThinkMs[lane]) return
+          const isPoseHoldGame =
+            snap.selectedGame === 'pose-wall' ||
+            snap.selectedGame === 'pose-copycat' ||
+            snap.selectedGame === 'pose-memory'
           if (this.humanMotion) {
-            // Typical human visual reaction time (~110–260 ms) + occasional 18% brief hesitation
-            const hesitate = Math.random() < (skill === 'good' ? 0.14 : 0.24)
+            // Typical human visual reaction time (~110–260 ms) + occasional brief hesitation.
+            // On pose-hold games, keep holding the pose with natural angle wobble instead of
+            // randomly dropping arms to 'relaxed' right before wall impact.
+            const hesitate = !isPoseHoldGame && Math.random() < (skill === 'good' ? 0.14 : 0.24)
             this.botNextThinkMs[lane] = now + (hesitate ? 260 + Math.random() * 240 : 110 + Math.random() * 150)
             if (hesitate) {
               // Momentary human brain-freeze / late reaction
@@ -329,15 +343,53 @@ export class SimulatorStudio {
     }, 50)
   }
 
+  private launchGame(gameId: GameId) {
+    this.selectedGame = gameId
+    this.introSeenAtMs = null
+    this.calSpotSeenAtMs = null
+    this.resultSeenAtMs = null
+    this.render()
+    this.host.enterSimulatedMatch({
+      gameId: this.selectedGame,
+      players: this.playerCount,
+      soloMode: this.soloMode,
+      difficulty: this.difficulty,
+      lowImpact: this.lowImpact,
+      cameraProfile: this.cameraProfile,
+    })
+  }
+
+  private stepGame(delta: -1 | 1) {
+    const idx = GAME_ORDER.indexOf(this.selectedGame)
+    const nextIdx = (idx + delta + GAME_ORDER.length) % GAME_ORDER.length
+    this.launchGame(GAME_ORDER[nextIdx])
+  }
+
   private render() {
     this.el.classList.toggle('collapsed', this.collapsed)
+    const gameIdx = Math.max(0, GAME_ORDER.indexOf(this.selectedGame))
+    const gameLabel = `${gameIdx + 1}/${GAME_ORDER.length} · ${GAMES[this.selectedGame].title}`
+
     if (this.collapsed) {
       this.el.innerHTML = `
-        <div class="sim-hdr">
-          <strong style="color:#38bdf8;">🧪 MOVAFETTI SIMULATOR</strong>
+        <div class="sim-hdr" style="gap:6px;">
+          <button class="sim-btn" data-sim="prev" title="Previous game">◀</button>
+          <strong style="color:#38bdf8;white-space:nowrap;font-size:12px;">${gameLabel}</strong>
+          <button class="sim-btn" data-sim="next" title="Next game">▶</button>
+          <button class="sim-btn ${this.showcaseAutoNext ? 'active' : ''}" data-sim="showcase" title="Auto-advance to next game after each match">📺 Auto</button>
           <button class="sim-btn" data-sim="toggle">Expand</button>
         </div>
       `
+      this.el.querySelector('[data-sim="prev"]')?.addEventListener('click', () => this.stepGame(-1))
+      this.el.querySelector('[data-sim="next"]')?.addEventListener('click', () => this.stepGame(1))
+      this.el.querySelector('[data-sim="showcase"]')?.addEventListener('click', () => {
+        this.showcaseAutoNext = !this.showcaseAutoNext
+        if (this.showcaseAutoNext && this.host.getSimSnapshot().screen !== 'play') {
+          this.launchGame(this.selectedGame)
+        } else {
+          this.render()
+        }
+      })
       this.el.querySelector('[data-sim="toggle"]')?.addEventListener('click', () => {
         this.collapsed = false
         this.render()
@@ -352,9 +404,17 @@ export class SimulatorStudio {
       </div>
 
       <div class="sim-row">
+        <button class="sim-btn" data-sim="prev" title="Previous game">◀ Prev</button>
         <select class="sim-select" data-sim="game" style="flex:1;">
-          ${GAME_ORDER.map((id) => `<option value="${id}" ${id === this.selectedGame ? 'selected' : ''}>${GAMES[id].key} · ${GAMES[id].title}</option>`).join('')}
+          ${GAME_ORDER.map((id, i) => `<option value="${id}" ${id === this.selectedGame ? 'selected' : ''}>${i + 1}/${GAME_ORDER.length} · ${GAMES[id].key} · ${GAMES[id].title}</option>`).join('')}
         </select>
+        <button class="sim-btn" data-sim="next" title="Next game">Next ▶</button>
+      </div>
+
+      <div class="sim-row">
+        <button class="sim-btn ${this.showcaseAutoNext ? 'active' : ''}" data-sim="showcase" style="flex:1;">
+          ${this.showcaseAutoNext ? '⏹ Stop Watch All (Auto-Next ON)' : '📺 Watch All Games (Auto-Next)'}
+        </button>
         <button class="sim-btn ${this.playerCount === 1 ? 'active' : ''}" data-sim-p="1">1P</button>
         <button class="sim-btn ${this.playerCount === 2 ? 'active' : ''}" data-sim-p="2">2P</button>
       </div>
@@ -446,6 +506,17 @@ export class SimulatorStudio {
     this.el.querySelector('[data-sim="toggle"]')?.addEventListener('click', () => {
       this.collapsed = true
       this.render()
+    })
+    this.el.querySelector('[data-sim="prev"]')?.addEventListener('click', () => this.stepGame(-1))
+    this.el.querySelector('[data-sim="next"]')?.addEventListener('click', () => this.stepGame(1))
+    this.el.querySelector('[data-sim="showcase"]')?.addEventListener('click', () => {
+      this.showcaseAutoNext = !this.showcaseAutoNext
+      if (this.showcaseAutoNext) {
+        this.collapsed = true
+        this.launchGame(this.selectedGame)
+      } else {
+        this.render()
+      }
     })
     this.el.querySelector<HTMLSelectElement>('[data-sim="game"]')?.addEventListener('change', (e) => {
       this.selectedGame = (e.target as HTMLSelectElement).value as GameId

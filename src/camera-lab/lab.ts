@@ -14,7 +14,7 @@ import { TrackFilter } from '../core/filter'
 import { toDisplayPose } from '../core/landmarks'
 import { LaneTracker } from '../core/lanes'
 import { inferLowerBody, type LowerBodyState } from '../core/lower-body-infer'
-import { ARM_IDS, describe, SEGMENT_IDS, similarity, type Descriptor, type SegmentId, type SimilarityResult } from '../core/similarity'
+import { AR_POSE_OPTS, ARM_IDS, describe, SEGMENT_IDS, similarity, type Descriptor, type SegmentId, type SimilarityResult } from '../core/similarity'
 import { containRect, toScreen } from '../core/transform'
 import { JOINTS, LANES, type FrameInput, type JointName, type Lane } from '../core/types'
 import { WALL_POSES } from '../games/pose-wall'
@@ -1250,7 +1250,6 @@ export class CameraSpaceLab {
     if (!this.testMode || !this.lastFrame) return
     const target = TEST_POSES[this.testPoseIdx]
     const segments = this.testUpperOnly ? UPPER_BODY_SEGMENTS : SEGMENT_IDS
-    const minLimbs = this.testUpperOnly ? 3 : 6
     let anyAdvanced = false
 
     for (const lane of this.solo ? (['P1'] as const) : LANES) {
@@ -1264,8 +1263,9 @@ export class CameraSpaceLab {
       }
       const described = describe(pf.j, cal.H * 0.06)
       const sim = similarity(target.desc, described.desc, {
+        ...AR_POSE_OPTS,
         segments,
-        minLimbs,
+        minLimbs: this.testUpperOnly ? 3 : AR_POSE_OPTS.minLimbs,
       })
       this.testSim[lane] = sim
 
@@ -1850,8 +1850,16 @@ export class CameraSpaceLab {
       const scoreColor = score === null ? '#94a3b8' : score >= 80 ? GREEN : score >= 60 ? GOLD : RED
       const verdict = score === null ? 'STEP IN' : score >= 80 ? 'GREAT! ✓' : score >= 60 ? 'ALMOST!' : 'ADJUST'
 
-      // 1. Draw target pose silhouette scaled to this player's exact calibrated body
-      const skel = buildSkeleton(target.desc, dimsOf(cal), { x: cal.neutralHipX, y: cal.neutralHipY })
+      // 1. Draw target pose silhouette gently centered on where the player is standing
+      const pf = this.lastFrame?.players[lane]
+      const hip =
+        pf && pf.valid && pf.j.lHip.ok && pf.j.rHip.ok
+          ? {
+              x: (pf.j.lHip.x + pf.j.rHip.x) / 2,
+              y: cal.neutralHipY + Math.max(-cal.H * 0.08, Math.min(cal.H * 0.08, (pf.j.lHip.y + pf.j.rHip.y) / 2 - cal.neutralHipY)),
+            }
+          : { x: cal.neutralHipX, y: cal.neutralHipY }
+      const skel = buildSkeleton(target.desc, dimsOf(cal), hip)
       ctx.save()
       ctx.strokeStyle = 'rgba(255, 216, 77, 0.85)'
       ctx.lineWidth = Math.max(7, rect.h * 0.014)

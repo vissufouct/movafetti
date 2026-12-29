@@ -2,7 +2,7 @@ import type { Calibration } from '../core/calibration'
 import { NEUTRAL } from '../core/body'
 import { roundHalfUp } from '../core/geometry'
 import { makeRng, shuffle } from '../core/rng'
-import { describe, reflect, similarity, type Descriptor, type SegmentId } from '../core/similarity'
+import { AR_POSE_OPTS, describe, reflect, similarity, type Descriptor, type SegmentId } from '../core/similarity'
 import type { Difficulty, FrameInput, Game, GameInput, Lane, PlayerFrame, Result } from '../core/types'
 import { LANES } from '../core/types'
 
@@ -255,7 +255,7 @@ export function replayCurrentWall(state: PoseWallState, nowMs: number): PoseWall
 export function validatePoseWallPractice(frame: PlayerFrame | null, cal: Calibration): boolean {
   if (!frame || !frame.valid) return false
   const d = describe(frame.hold, 0.03 * cal.H).desc
-  const res = similarity(WALL_POSES[0].desc, d, { critical: ['lUpperArm', 'rUpperArm'] })
+  const res = similarity(WALL_POSES[0].desc, d, { ...AR_POSE_OPTS, critical: ['lUpperArm', 'rUpperArm'] })
   return res.valid && (res.score ?? 0) >= 65
 }
 
@@ -328,15 +328,28 @@ export const poseWallGame: Game<PoseWallState, GameInput, PoseWallConfig, PoseWa
         const pf = latestFrame?.players[lane] ?? null
         if (pf && pf.valid) {
           const desc = describe(pf.hold, 0.03 * cal.H).desc
-          const sim = similarity(target.desc, desc, { critical: target.critical })
+          const sim = similarity(target.desc, desc, { ...AR_POSE_OPTS, critical: target.critical })
           if (sim.score !== null) ls.liveSim = sim.score
           if (sim.weakest !== null) ls.weakest = sim.weakest
-          if (timeMs >= holdStartMs && timeMs <= impactMs && sim.valid && sim.score !== null) {
-            ls.holdWeightedSum += sim.score * dtMs
-            ls.holdReliableMs += dtMs
+          if (sim.valid && sim.score !== null) {
             ls.lastReliableT = timeMs
             ls.lastReliableSim = sim.score
+            if (timeMs >= holdStartMs && timeMs <= impactMs) {
+              ls.holdWeightedSum += sim.score * dtMs
+              ls.holdReliableMs += dtMs
+            }
           }
+        } else if (
+          latestFrame === null &&
+          timeMs >= holdStartMs &&
+          timeMs <= impactMs &&
+          ls.lastReliableSim !== null &&
+          timeMs - ls.lastReliableT <= POSE_WALL_TUNING.finalSampleMaxAgeMs
+        ) {
+          // Engine ticks at 60 Hz while webcams/simulators deliver pose frames at 15–30 Hz.
+          // Carry forward the most recent fresh sample between camera frames without advancing lastReliableT.
+          ls.holdWeightedSum += ls.lastReliableSim * dtMs
+          ls.holdReliableMs += dtMs
         }
       }
 

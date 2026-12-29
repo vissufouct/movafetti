@@ -326,6 +326,34 @@ export class Calibrator {
   }
 }
 
+/**
+ * Standard human anatomical limb ratios relative to standing height H (nose-to-ankle).
+ * Used both for clean reference silhouettes (Pose Memory, demos) and as a soft guardrail
+ * so tilted cameras or Small Room calibration never produce distorted limb proportions.
+ */
+export const STANDARD_PROPORTIONS = {
+  W: 0.255,
+  hipWidth: 0.175,
+  upperArm: 0.215,
+  forearm: 0.195,
+  thigh: 0.255,
+  shin: 0.25,
+  torso: 0.34,
+  neck: 0.12,
+} as const
+
+/**
+ * Hybrid proportion safeguard: preserves real player-specific proportions within
+ * realistic anatomical bounds (±25%) while gently clamping camera-angle or
+ * partial-body outliers toward standard human ratios.
+ */
+export function safeguardProportion(measured: number, H: number, stdRatio: number): number {
+  const std = H * stdRatio
+  if (!Number.isFinite(measured) || measured <= 0) return std
+  const clamped = Math.max(std * 0.75, Math.min(std * 1.28, measured))
+  return clamped * 0.8 + std * 0.2
+}
+
 export function computeCalibration(
   lane: Lane,
   samples: Record<'relaxed' | 'wide' | 'overhead', Snap[]>,
@@ -343,21 +371,31 @@ export function computeCalibration(
   const noseToHip = Math.max(40, hipY - noseY)
   const H = smallRoom ? noseToHip / 0.46 : Math.max(60, rawF - noseY)
   const F = smallRoom ? hipY + H * 0.54 : rawF
-  const W = m((s) => dist(s.lShoulder, s.rShoulder))
-  const hipWidth = m((s) => dist(s.lHip, s.rHip))
+  const rawW = m((s) => dist(s.lShoulder, s.rShoulder))
+  const rawHipWidth = m((s) => dist(s.lHip, s.rHip))
   const avg2 = (s: Snap, a1: JointName, b1: JointName, a2: JointName, b2: JointName) => (dist(s[a1], s[b1]) + dist(s[a2], s[b2])) / 2
-  const upper = Math.max(
+  const rawUpper = Math.max(
     m((s) => avg2(s, 'lShoulder', 'lElbow', 'rShoulder', 'rElbow')),
     samples.wide.length ? m((s) => avg2(s, 'lShoulder', 'lElbow', 'rShoulder', 'rElbow'), samples.wide) : 0,
   )
-  const fore = Math.max(
+  const rawFore = Math.max(
     m((s) => avg2(s, 'lElbow', 'lWrist', 'rElbow', 'rWrist')),
     samples.wide.length ? m((s) => avg2(s, 'lElbow', 'lWrist', 'rElbow', 'rWrist'), samples.wide) : 0,
   )
-  const thigh = smallRoom ? H * 0.24 : m((s) => avg2(s, 'lHip', 'lKnee', 'rHip', 'rKnee'))
-  const shin = smallRoom ? H * 0.24 : m((s) => avg2(s, 'lKnee', 'lAnkle', 'rKnee', 'rAnkle'))
-  const torso = m((s) => dist(mid(s.lHip, s.rHip), mid(s.lShoulder, s.rShoulder)))
-  const neck = m((s) => dist(mid(s.lShoulder, s.rShoulder), s.nose))
+  const rawThigh = smallRoom ? H * STANDARD_PROPORTIONS.thigh : m((s) => avg2(s, 'lHip', 'lKnee', 'rHip', 'rKnee'))
+  const rawShin = smallRoom ? H * STANDARD_PROPORTIONS.shin : m((s) => avg2(s, 'lKnee', 'lAnkle', 'rKnee', 'rAnkle'))
+  const rawTorso = m((s) => dist(mid(s.lHip, s.rHip), mid(s.lShoulder, s.rShoulder)))
+  const rawNeck = m((s) => dist(mid(s.lShoulder, s.rShoulder), s.nose))
+
+  // Hybrid proportion safeguard: keeps player-specific alignment while preventing webcam distortion
+  const W = safeguardProportion(rawW, H, STANDARD_PROPORTIONS.W)
+  const hipWidth = safeguardProportion(rawHipWidth, H, STANDARD_PROPORTIONS.hipWidth)
+  const upper = safeguardProportion(rawUpper, H, STANDARD_PROPORTIONS.upperArm)
+  const fore = safeguardProportion(rawFore, H, STANDARD_PROPORTIONS.forearm)
+  const thigh = safeguardProportion(rawThigh, H, STANDARD_PROPORTIONS.thigh)
+  const shin = safeguardProportion(rawShin, H, STANDARD_PROPORTIONS.shin)
+  const torso = safeguardProportion(rawTorso, H, STANDARD_PROPORTIONS.torso)
+  const neck = safeguardProportion(rawNeck, H, STANDARD_PROPORTIONS.neck)
 
   const u = (x: number) => (x - hipX) / H
   const v = (y: number) => (F - y) / H

@@ -97,7 +97,18 @@ export type SimilarityOpts = {
   segments?: readonly SegmentId[]
   /** Minimum limb segments required (default 7 of 8). */
   minLimbs?: number
+  /** AR grace deadzone in degrees: errors <= graceDeg score 100% (default 0 for strict PRD math). */
+  graceDeg?: number
+  /** When true, lower legs (lShin/rShin) use half weight (0.5) so noisy/clipped AR feet don't tank scores. */
+  softFeet?: boolean
 }
+
+/** Shared AR-friendly pose scoring options for live camera gameplay. */
+export const AR_POSE_OPTS = {
+  graceDeg: 14,
+  softFeet: true,
+  minLimbs: 5,
+} as const
 
 export type SimilarityResult = {
   /** 0–100 unrounded, or null when the comparison is invalid. */
@@ -110,14 +121,16 @@ export type SimilarityResult = {
 }
 
 /**
- * Common pose comparison (PRD 3.4): 100 × weighted mean of max(0, 1 − d/90).
- * Limb weight 1, torso weight 2. Missing non-critical segments are excluded
- * from both sums. Used identically for preview and scoring.
+ * Common pose comparison (PRD 3.4): 100 × weighted mean of max(0, 1 − d_eff/90).
+ * Limb weight 1 (or 0.5 for shins when `softFeet: true`), torso weight 2.
+ * Missing non-critical segments are excluded from both sums.
  */
 export function similarity(target: Descriptor, live: Descriptor, opts: SimilarityOpts = {}): SimilarityResult {
   const allowed = opts.segments ?? SEGMENT_IDS
   const limbsAllowed = allowed.filter((s) => s !== 'torso')
   const minLimbs = opts.minLimbs ?? Math.min(7, limbsAllowed.length)
+  const graceDeg = Math.max(0, opts.graceDeg ?? 0)
+  const softFeet = Boolean(opts.softFeet)
   const errors: Partial<Record<SegmentId, number>> = {}
   let num = 0
   let den = 0
@@ -130,8 +143,9 @@ export function similarity(target: Descriptor, live: Descriptor, opts: Similarit
     if (a === undefined || b === undefined) continue
     const d = angleDiff(a, b)
     errors[id] = d
-    const w = WEIGHT[id]
-    const s = Math.max(0, 1 - d / 90)
+    const dEff = Math.max(0, d - graceDeg)
+    const w = softFeet && (id === 'lShin' || id === 'rShin') ? 0.5 : WEIGHT[id]
+    const s = Math.max(0, 1 - dEff / 90)
     num += w * s
     den += w
     if (id !== 'torso') limbs++

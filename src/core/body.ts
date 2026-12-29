@@ -1,6 +1,6 @@
 import type { JointName, Vec } from './types'
 import type { Descriptor, SegmentId } from './similarity'
-import type { Calibration, Limbs } from './calibration'
+import { STANDARD_PROPORTIONS, type Calibration, type Limbs } from './calibration'
 
 /** Neutral standing directions (screen degrees, up positive). */
 export const NEUTRAL: Record<SegmentId, number> = {
@@ -20,6 +20,22 @@ const at = (p: Vec, deg: number, l: number): Vec => {
 export type BodyDims = { limbs: Limbs; W: number; hipWidth: number }
 
 export const dimsOf = (c: Calibration): BodyDims => ({ limbs: c.limbs, W: c.W, hipWidth: c.hipWidth })
+
+/** Standardized fair silhouette dimensions for any display height H (for reference cards & previews). */
+export function standardDimsForHeight(H: number): BodyDims {
+  return {
+    W: H * STANDARD_PROPORTIONS.W,
+    hipWidth: H * STANDARD_PROPORTIONS.hipWidth,
+    limbs: {
+      upperArm: H * STANDARD_PROPORTIONS.upperArm,
+      forearm: H * STANDARD_PROPORTIONS.forearm,
+      thigh: H * STANDARD_PROPORTIONS.thigh,
+      shin: H * STANDARD_PROPORTIONS.shin,
+      torso: H * STANDARD_PROPORTIONS.torso,
+      neck: H * STANDARD_PROPORTIONS.neck,
+    },
+  }
+}
 
 /**
  * Build a skeleton from directions and the player's own limb lengths,

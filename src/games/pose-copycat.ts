@@ -3,7 +3,7 @@ import { toLocal } from '../core/calibration'
 import { buildSkeleton, correctionFor, dimsOf, SEGMENT_JOINTS } from '../core/body'
 import { circularMean, roundHalfUp } from '../core/geometry'
 import { makeRng } from '../core/rng'
-import { ARM_IDS, describe, limbsAwayFrom, SEGMENT_IDS, similarity, type Descriptor, type SegmentId } from '../core/similarity'
+import { AR_POSE_OPTS, ARM_IDS, describe, limbsAwayFrom, SEGMENT_IDS, similarity, type Descriptor, type SegmentId } from '../core/similarity'
 import type { Difficulty, FrameInput, Game, GameInput, Lane, PlayerFrame, Result } from '../core/types'
 import { other } from '../core/types'
 import { WALL_POSES } from './pose-wall'
@@ -267,7 +267,11 @@ export const poseCopycatGame: Game<CopycatState, GameInput, CopycatConfig, Copyc
 
       if (pf && pf.valid && prev.lockedTarget) {
         const desc = describe(pf.hold, 0.03 * cal.H).desc
-        const sim = similarity(prev.lockedTarget, desc, { segments: allowed, minLimbs })
+        const sim = similarity(prev.lockedTarget, desc, {
+          ...AR_POSE_OPTS,
+          segments: allowed,
+          minLimbs: Math.min(minLimbs, AR_POSE_OPTS.minLimbs),
+        })
         if (sim.score !== null) liveSim = sim.score
         if (sim.weakest !== null) liveWeakest = sim.weakest
         copySamples.push({ t: timeMs, dt: dtMs, sim: sim.score, weakest: sim.weakest })

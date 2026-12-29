@@ -1,12 +1,14 @@
 import { describe as suite, expect, it } from 'vitest'
 import { angleDiff, circularMean, roundHalfUp } from '../src/core/geometry'
-import { describe, reflect, similarity } from '../src/core/similarity'
+import { AR_POSE_OPTS, describe, reflect, similarity } from '../src/core/similarity'
 import { LaneTracker } from '../src/core/lanes'
 import { TrackFilter } from '../src/core/filter'
-import { Calibrator, evaluateSpotLock, toLocal } from '../src/core/calibration'
+import { Calibrator, evaluateSpotLock, safeguardProportion, STANDARD_PROPORTIONS, toLocal } from '../src/core/calibration'
+import { standardDimsForHeight } from '../src/core/body'
 import { inferLowerBody } from '../src/core/lower-body-infer'
 import { analyzeWorldDepthAndTilt, AntiTeleportGuard, OneEuroTrackFilter } from '../src/core/accuracy-lab'
 import { evaluateMoveDetector, extractFeatureRow, summarizeClip } from '../src/core/rehearsal-features'
+import { getGameMeta, getLanguage, getUiStrings, setLanguage, t } from '../src/core/i18n'
 import { ReadinessController } from '../src/core/readiness'
 import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
 import { toDisplayPose } from '../src/core/landmarks'
@@ -406,5 +408,69 @@ suite('Accuracy Lab engines ($0 local)', () => {
     expect(sum.frameCount).toBe(1)
     expect(sum.maxNoseDropH).toBeGreaterThan(0.14)
     expect(sum.maxInferredCount).toBe(2)
+  })
+
+  it('multilanguage i18n switches cleanly between English and Portuguese for all 12 games', () => {
+    setLanguage('en')
+    expect(getLanguage()).toBe('en')
+    expect(t('quickPlay')).toBe('Quick Play')
+    expect(getUiStrings().tagline).toBe('Move more. Have more fun.')
+
+    setLanguage('pt')
+    expect(getLanguage()).toBe('pt')
+    expect(t('quickPlay')).toBe('Jogo Rápido')
+    expect(getUiStrings().tagline).toBe('Move mais. Diverte-te mais.')
+    for (const id of GAME_ORDER) {
+      expect(getGameMeta(id).title.length).toBeGreaterThan(2)
+      expect(getGameMeta(id).practicePrompt.length).toBeGreaterThan(5)
+    }
+    setLanguage('en')
+  })
+
+  it('hybrid proportion safeguard clamps distorted outliers while keeping standardized card ratios identical across heights', () => {
+    const H = 400
+    const stdForearm = H * STANDARD_PROPORTIONS.forearm
+    // Extreme distortion (2.5x too long or 0.2x too short) is safely clamped
+    expect(safeguardProportion(stdForearm * 2.5, H, STANDARD_PROPORTIONS.forearm)).toBeLessThan(stdForearm * 1.25)
+    expect(safeguardProportion(stdForearm * 0.2, H, STANDARD_PROPORTIONS.forearm)).toBeGreaterThan(stdForearm * 0.78)
+    // Normal player variation is preserved (narrower vs broader shoulders stay distinct)
+    const narrow = safeguardProportion(H * 0.22, H, STANDARD_PROPORTIONS.W)
+    const broad = safeguardProportion(H * 0.3, H, STANDARD_PROPORTIONS.W)
+    expect(broad).toBeGreaterThan(narrow)
+    // Standardized dims scale identically regardless of height
+    const dShort = standardDimsForHeight(300)
+    const dTall = standardDimsForHeight(600)
+    expect(dTall.limbs.upperArm / dShort.limbs.upperArm).toBeCloseTo(2, 5)
+    expect(dTall.W / dShort.W).toBeCloseTo(2, 5)
+  })
+
+  it('AR_POSE_OPTS gives 14deg grace deadzone, softer shin weighting, and passes with 5 visible limbs', () => {
+    const target = {
+      torso: 90,
+      lUpperArm: 140, lForearm: 140,
+      rUpperArm: 40, rForearm: 40,
+      lThigh: 250, lShin: 250,
+      rThigh: 290, rShin: 290,
+    }
+    // 12deg natural AR wobble on every limb -> still scores 100% with AR_POSE_OPTS!
+    const wobbled = {
+      torso: 98,
+      lUpperArm: 152, lForearm: 128,
+      rUpperArm: 52, rForearm: 28,
+      lThigh: 262, lShin: 238,
+      rThigh: 302, rShin: 278,
+    }
+    expect(similarity(target, wobbled, AR_POSE_OPTS).score).toBe(100)
+
+    // Missing both shins (e.g. Small Room) -> still valid with minLimbs: 5
+    const noShins = {
+      torso: 90,
+      lUpperArm: 140, lForearm: 140,
+      rUpperArm: 40, rForearm: 40,
+      lThigh: 250, rThigh: 290,
+    }
+    const res = similarity(target, noShins, AR_POSE_OPTS)
+    expect(res.valid).toBe(true)
+    expect(res.score).toBe(100)
   })
 })

@@ -7,16 +7,19 @@ import { LANES } from '../core/types'
 
 export const JUGGLE_TUNING = {
   durationMs: 45_000,
-  spawnEveryMs: { easy: 9000, standard: 7000, expert: 5500 } as Record<Difficulty, number>,
-  maxBalls: 6,
-  ballRadiusH: 0.06,
-  hitRadiusH: { easy: 0.14, standard: 0.11, expert: 0.095 } as Record<Difficulty, number>,
-  /** Distinct ball speed profiles (gravity in H/s² and bounce impulse in H/s). */
+  spawnEveryMs: { easy: 4800, standard: 3400, expert: 2500 } as Record<Difficulty, number>,
+  maxBalls: 10,
+  ballRadiusH: 0.068,
+  hitRadiusH: { easy: 0.15, standard: 0.12, expert: 0.10 } as Record<Difficulty, number>,
+  /** Distinct balloon size & weight profiles: big floaty, medium classic, and small lively balloons. */
   tiers: [
-    { name: 'slow', color: '#34d399', gravity: 0.52, bounceVy: 0.84 },
-    { name: 'medium', color: '#38bdf8', gravity: 0.78, bounceVy: 1.02 },
-    { name: 'fast', color: '#ffd84d', gravity: 1.08, bounceVy: 1.2 },
+    { name: 'floaty', color: '#34d399', sizeScale: 1.34, gravity: 0.24, maxFall: 0.24, bounceVy: 0.74 },
+    { name: 'medium', color: '#38bdf8', sizeScale: 1.0, gravity: 0.34, maxFall: 0.32, bounceVy: 0.86 },
+    { name: 'lively', color: '#f472b6', sizeScale: 0.74, gravity: 0.46, maxFall: 0.40, bounceVy: 0.98 },
   ] as const,
+  /** Air drag coefficients (s^-1): strong vertical drag for apex hover, slightly gentler horizontal drag so angled taps visibly arc. */
+  airDragX: 1.25,
+  airDragY: 1.9,
   bounceCooldownMs: 220,
 }
 
@@ -27,6 +30,8 @@ export type JuggleBall = {
   v: number
   vu: number
   vv: number
+  wobblePhase: number
+  lastTapMs: number
   cooldownUntilMs: number
   alive: boolean
 }
@@ -66,9 +71,11 @@ function makeBall(lane: Lane, idx: number, u: number, tier: 0 | 1 | 2): JuggleBa
     id: `${lane}-b-${idx}`,
     tier,
     u: lane === 'P1' ? u : -u,
-    v: 1.08,
-    vu: (idx % 2 === 0 ? 1 : -1) * 0.06,
+    v: 1.05,
+    vu: (idx % 2 === 0 ? 1 : -1) * 0.05,
     vv: 0,
+    wobblePhase: idx * 1.9 + (lane === 'P1' ? 0 : 0.8),
+    lastTapMs: -Infinity,
     cooldownUntilMs: -Infinity,
     alive: true,
   }
@@ -141,32 +148,49 @@ export const skyJuggleGame: Game<JuggleState, GameInput, JuggleConfig, JuggleEve
 
       for (const b of ls.balls) {
         const tier = JUGGLE_TUNING.tiers[b.tier]
-        b.vv -= tier.gravity * dtS
+        const dragX = Math.exp(-JUGGLE_TUNING.airDragX * dtS)
+        const dragY = Math.exp(-JUGGLE_TUNING.airDragY * dtS)
+        // Balloon physics: gentle downward drift capped at soft terminal velocity, anisotropic air drag, subtle sway
+        b.vv = Math.max(-tier.maxFall, (b.vv - tier.gravity * dtS) * (b.vv > 0 ? dragY : 1))
+        const swayAccel = Math.sin(timeMs * 0.0026 + b.wobblePhase) * 0.16
+        b.vu = (b.vu + swayAccel * dtS) * dragX
         b.u += b.vu * dtS
         b.v += b.vv * dtS
 
-        // Keep ball inside player's lane walls & ceiling
+        // Keep balloon softly cushioned inside player's lane walls & ceiling
         if (b.u < -0.38) {
           b.u = -0.38
-          b.vu = Math.abs(b.vu) * 0.85
+          b.vu = Math.abs(b.vu) * 0.65
         } else if (b.u > 0.38) {
           b.u = 0.38
-          b.vu = -Math.abs(b.vu) * 0.85
+          b.vu = -Math.abs(b.vu) * 0.65
         }
-        if (b.v > 1.15) {
-          b.v = 1.15
-          b.vv = -Math.abs(b.vv) * 0.5
+        if (b.v > 1.12) {
+          b.v = 1.12
+          b.vv = -Math.abs(b.vv) * 0.35
         }
 
-        // Check bounce against player joints
+        // Check buoyant tap against player joints (contact angle + joint type shape the upward balloon arc)
         if (pf && pf.valid && timeMs >= b.cooldownUntilMs) {
           const bp = fromLocal(cal, b.u, b.v)
+          const bHitR = hitR * (0.75 + 0.25 * tier.sizeScale)
           for (const jn of joints) {
             const pt = pf.j[jn]
             if (!pt.ok) continue
-            if (dist(pt, bp) <= hitR) {
-              b.vv = tier.bounceVy
-              b.vu = clamp((bp.x - pt.x) / (cal.H * 0.45), -0.32, 0.32)
+            const d = dist(pt, bp)
+            if (d <= bHitR) {
+              // Contact normal from joint -> balloon center (upward in screen coords is negative Y)
+              const nx = d > 1 ? (bp.x - pt.x) / d : 0
+              const isLowerLimb = jn === 'lKnee' || jn === 'rKnee' || jn === 'lAnkle' || jn === 'rAnkle'
+              // Center hits underneath pop higher; glancing side hits arc wider sideways
+              const centerFactor = 1 - Math.min(0.65, Math.abs(nx) * 0.55)
+              const limbBoost = isLowerLimb ? 1.14 : 1.0
+              const jitter = (rng.next() - 0.5) * 0.14
+              b.vv = tier.bounceVy * (0.82 + 0.32 * centerFactor) * limbBoost
+              const lateralKick = nx * (isLowerLimb ? 0.72 : 0.92) + jitter
+              b.vu = clamp(b.vu * 0.25 + lateralKick, -0.95, 0.95)
+              b.wobblePhase += 0.9 + Math.abs(nx) * 1.1
+              b.lastTapMs = timeMs
               b.cooldownUntilMs = timeMs + JUGGLE_TUNING.bounceCooldownMs
               ls.totalBounces += 1
               events.push({ type: 'bounce', lane, ballId: b.id })
@@ -194,19 +218,19 @@ export const skyJuggleGame: Game<JuggleState, GameInput, JuggleConfig, JuggleEve
       let reason = ''
       if (a1 > a2) {
         winner = 'P1'
-        reason = `P1 kept more balls in the air (${a1}–${a2}).`
+        reason = `P1 kept more balloons in the air (${a1}–${a2}).`
       } else if (a2 > a1) {
         winner = 'P2'
-        reason = `P2 kept more balls in the air (${a2}–${a1}).`
+        reason = `P2 kept more balloons in the air (${a2}–${a1}).`
       } else if (lanes.P1.totalBounces > lanes.P2.totalBounces) {
         winner = 'P1'
-        reason = `Both kept ${a1} balls up — P1 had more bounces (${lanes.P1.totalBounces}–${lanes.P2.totalBounces}).`
+        reason = `Both kept ${a1} balloons up — P1 had more taps (${lanes.P1.totalBounces}–${lanes.P2.totalBounces}).`
       } else if (lanes.P2.totalBounces > lanes.P1.totalBounces) {
         winner = 'P2'
-        reason = `Both kept ${a1} balls up — P2 had more bounces (${lanes.P2.totalBounces}–${lanes.P1.totalBounces}).`
+        reason = `Both kept ${a1} balloons up — P2 had more taps (${lanes.P2.totalBounces}–${lanes.P1.totalBounces}).`
       } else {
         winner = 'draw'
-        reason = `Tied with ${a1} balls in the air and ${lanes.P1.totalBounces} bounces each.`
+        reason = `Tied with ${a1} balloons in the air and ${lanes.P1.totalBounces} taps each.`
       }
       result = {
         winner,

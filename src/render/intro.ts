@@ -1,7 +1,7 @@
 import type { ContentRect } from '../core/transform'
 import type { ReadyState } from '../core/readiness'
 import type { GameId } from '../core/types'
-import { GAMES } from '../core/strings'
+import { getGameMeta, getLanguage, localizeCue, t as tr } from '../core/i18n'
 
 const P1 = '#22e5ff'
 const P2 = '#ff8a1f'
@@ -26,7 +26,8 @@ const SHORT_SUB: Record<GameId, string> = {
   'jump-tug': 'Jump fast to push the rope flag',
 }
 
-function drawTag(ctx: CanvasRenderingContext2D, x: number, y: number, text: string, color: string) {
+function drawTag(ctx: CanvasRenderingContext2D, x: number, y: number, rawText: string, color: string) {
+  const text = localizeCue(rawText)
   ctx.save()
   ctx.font = '900 13px system-ui, sans-serif'
   const w = ctx.measureText(text).width + 18
@@ -45,6 +46,38 @@ function drawTag(ctx: CanvasRenderingContext2D, x: number, y: number, text: stri
   ctx.restore()
 }
 
+function drawStepStrip(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  y: number,
+  steps: readonly [string, string, string],
+  activeIdx: number,
+) {
+  ctx.save()
+  ctx.font = '900 12px system-ui, sans-serif'
+  const gap = 10
+  const widths = steps.map((s) => ctx.measureText(s).width + 22)
+  const totalW = widths.reduce((a, b) => a + b, 0) + gap * 2
+  let x = cx - totalW / 2
+  for (let i = 0; i < 3; i++) {
+    const w = widths[i]
+    const active = i === activeIdx
+    ctx.fillStyle = active ? 'rgba(34, 229, 255, 0.22)' : 'rgba(15, 23, 42, 0.85)'
+    ctx.strokeStyle = active ? P1 : 'rgba(148, 163, 184, 0.35)'
+    ctx.lineWidth = active ? 2.5 : 1.5
+    ctx.beginPath()
+    ctx.roundRect(x, y - 13, w, 26, 13)
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = active ? '#ffffff' : '#94a3b8'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(steps[i], x + w / 2, y + 0.5)
+    x += w + gap
+  }
+  ctx.restore()
+}
+
 function drawStick(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -54,71 +87,166 @@ function drawStick(
   opts: {
     crouch?: number
     jumpY?: number
+    lean?: number
     lArmAngle?: number
     rArmAngle?: number
+    lForeAngle?: number
+    rForeAngle?: number
     lLegSpread?: number
     rLegSpread?: number
     kickDir?: number
     punchDir?: number
     shield?: boolean
+    dots?: readonly ('hands' | 'knees' | 'feet')[]
+    ghost?: boolean
   } = {},
 ) {
   const crouch = opts.crouch ?? 0
   const jy = opts.jumpY ?? 0
+  const lean = opts.lean ?? 0
   const hipY = floorY - h * (0.48 - crouch * 0.2) - jy
-  const shY = hipY - h * 0.3
-  const headY = shY - h * 0.14
-  const armLen = h * 0.28
-  const legLen = h * 0.45
+  const torsoLen = h * 0.3
+  const shX = x + Math.sin(lean) * torsoLen
+  const shY = hipY - Math.cos(lean) * torsoLen
+  const headX = shX + Math.sin(lean) * h * 0.14
+  const headY = shY - Math.cos(lean) * h * 0.14
+  const upperArm = h * 0.16
+  const foreArm = h * 0.16
+  const legLen = h * 0.46
+  const shHalf = h * 0.1
+  const hipHalf = h * 0.065
 
   ctx.save()
+
+  // Subtle floor shadow (shrinks when jumping)
+  if (!opts.ghost) {
+    const shScale = Math.max(0.35, 1 - jy / (h * 0.65))
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)'
+    ctx.beginPath()
+    ctx.ellipse(x, floorY + 2, h * 0.18 * shScale, h * 0.035 * shScale, 0, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
   ctx.strokeStyle = color
   ctx.fillStyle = color
-  ctx.lineWidth = Math.max(4, h * 0.045)
+  ctx.lineWidth = Math.max(4, h * 0.048)
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
+  if (!opts.ghost) {
+    ctx.shadowColor = color
+    ctx.shadowBlur = 10
+  }
 
+  // Head + neon visor
+  const headR = h * 0.09
   ctx.beginPath()
-  ctx.arc(x, headY, h * 0.085, 0, Math.PI * 2)
+  ctx.arc(headX, headY, headR, 0, Math.PI * 2)
+  if (!opts.ghost) {
+    ctx.fillStyle = '#071124'
+    ctx.fill()
+  }
   ctx.stroke()
+  if (!opts.ghost) {
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.roundRect(headX - headR * 0.62, headY - headR * 0.22, headR * 1.24, headR * 0.38, headR * 0.18)
+    ctx.fill()
+  }
 
+  // Torso + shoulders + hips
   ctx.beginPath()
-  ctx.moveTo(x, shY)
+  ctx.moveTo(shX - shHalf, shY)
+  ctx.lineTo(shX + shHalf, shY)
+  ctx.moveTo(shX, shY)
   ctx.lineTo(x, hipY)
+  ctx.moveTo(x - hipHalf, hipY)
+  ctx.lineTo(x + hipHalf, hipY)
   ctx.stroke()
 
+  // Articulated 2-segment arms (upper arm + forearm)
   const la = opts.lArmAngle ?? -2.2
   const ra = opts.rArmAngle ?? -0.9
-  const lx = opts.punchDir && opts.punchDir < 0 ? x - armLen * 1.35 : x + Math.cos(la) * armLen
-  const ly = opts.punchDir && opts.punchDir < 0 ? shY : shY - Math.sin(la) * armLen
-  const rx = opts.punchDir && opts.punchDir > 0 ? x + armLen * 1.35 : x + Math.cos(ra) * armLen
-  const ry = opts.punchDir && opts.punchDir > 0 ? shY : shY - Math.sin(ra) * armLen
+  const lfa = opts.lForeAngle ?? la + 0.22
+  const rfa = opts.rForeAngle ?? ra - 0.22
+
+  const lShX = shX - shHalf
+  const rShX = shX + shHalf
+  const lElbX = opts.punchDir && opts.punchDir < 0 ? lShX - upperArm * 1.05 : lShX + Math.cos(la) * upperArm
+  const lElbY = opts.punchDir && opts.punchDir < 0 ? shY : shY - Math.sin(la) * upperArm
+  const lx = opts.punchDir && opts.punchDir < 0 ? lElbX - foreArm * 1.1 : lElbX + Math.cos(lfa) * foreArm
+  const ly = opts.punchDir && opts.punchDir < 0 ? shY : lElbY - Math.sin(lfa) * foreArm
+
+  const rElbX = opts.punchDir && opts.punchDir > 0 ? rShX + upperArm * 1.05 : rShX + Math.cos(ra) * upperArm
+  const rElbY = opts.punchDir && opts.punchDir > 0 ? shY : shY - Math.sin(ra) * upperArm
+  const rx = opts.punchDir && opts.punchDir > 0 ? rElbX + foreArm * 1.1 : rElbX + Math.cos(rfa) * foreArm
+  const ry = opts.punchDir && opts.punchDir > 0 ? shY : rElbY - Math.sin(rfa) * foreArm
+
   ctx.beginPath()
-  ctx.moveTo(x, shY + h * 0.04)
+  ctx.moveTo(lShX, shY)
+  ctx.lineTo(lElbX, lElbY)
   ctx.lineTo(lx, ly)
-  ctx.moveTo(x, shY + h * 0.04)
+  ctx.moveTo(rShX, shY)
+  ctx.lineTo(rElbX, rElbY)
   ctx.lineTo(rx, ry)
   ctx.stroke()
 
+  // Articulated 2-segment legs (knees bend naturally during crouch & jump!)
   const ls = opts.lLegSpread ?? 0.22
   const rs = opts.rLegSpread ?? 0.22
-  const lFootX = opts.kickDir && opts.kickDir < 0 ? x - legLen * 0.95 : x - legLen * ls
-  const lFootY = opts.kickDir && opts.kickDir < 0 ? hipY + h * 0.05 : floorY - jy
-  const rFootX = opts.kickDir && opts.kickDir > 0 ? x + legLen * 0.95 : x + legLen * rs
-  const rFootY = opts.kickDir && opts.kickDir > 0 ? hipY + h * 0.05 : floorY - jy
+  const lFootX = opts.kickDir && opts.kickDir < 0 ? x - legLen * 0.96 : x - legLen * ls
+  const lFootY = opts.kickDir && opts.kickDir < 0 ? hipY + h * 0.02 : floorY - jy
+  const rFootX = opts.kickDir && opts.kickDir > 0 ? x + legLen * 0.96 : x + legLen * rs
+  const rFootY = opts.kickDir && opts.kickDir > 0 ? hipY + h * 0.02 : floorY - jy
+
+  const kneeBend = crouch * h * 0.13 + (jy > 4 ? Math.min(h * 0.1, jy * 0.22) : 0)
+  const lKneeX = (x - hipHalf + lFootX) / 2 - kneeBend
+  const lKneeY = (hipY + lFootY) / 2 - (jy > 4 ? jy * 0.15 : 0)
+  const rKneeX = (x + hipHalf + rFootX) / 2 + kneeBend
+  const rKneeY = (hipY + rFootY) / 2 - (jy > 4 ? jy * 0.15 : 0)
+
   ctx.beginPath()
-  ctx.moveTo(x, hipY)
+  ctx.moveTo(x - hipHalf, hipY)
+  ctx.lineTo(lKneeX, lKneeY)
   ctx.lineTo(lFootX, lFootY)
-  ctx.moveTo(x, hipY)
+  ctx.moveTo(x + hipHalf, hipY)
+  ctx.lineTo(rKneeX, rKneeY)
   ctx.lineTo(rFootX, rFootY)
   ctx.stroke()
 
+  // Compact glowing tracked-joint dots (matches actual gameplay indicators!)
+  if (opts.dots && !opts.ghost) {
+    ctx.shadowBlur = 6
+    const dotR = Math.max(4, h * 0.042)
+    const drawDot = (dx: number, dy: number) => {
+      ctx.fillStyle = GOLD
+      ctx.beginPath()
+      ctx.arc(dx, dy, dotR, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.fillStyle = '#ffffff'
+      ctx.beginPath()
+      ctx.arc(dx, dy, dotR * 0.42, 0, Math.PI * 2)
+      ctx.fill()
+    }
+    if (opts.dots.includes('hands')) {
+      drawDot(lx, ly)
+      drawDot(rx, ry)
+    }
+    if (opts.dots.includes('knees')) {
+      drawDot(lKneeX, lKneeY)
+      drawDot(rKneeX, rKneeY)
+    }
+    if (opts.dots.includes('feet')) {
+      drawDot(lFootX, lFootY)
+      drawDot(rFootX, rFootY)
+    }
+  }
+
   if (opts.shield) {
     ctx.strokeStyle = color
-    ctx.globalAlpha = 0.75
+    ctx.globalAlpha = 0.8
     ctx.lineWidth = 4
     ctx.beginPath()
-    ctx.arc(x, (shY + hipY) / 2, h * 0.36, 0, Math.PI * 2)
+    ctx.arc(shX, (shY + hipY) / 2, h * 0.36, 0, Math.PI * 2)
     ctx.stroke()
   }
   ctx.restore()
@@ -136,7 +264,7 @@ export function drawGameIntro(
   solo: boolean,
   readyState?: ReadyState,
 ) {
-  const g = GAMES[gameId]
+  const g = getGameMeta(gameId)
   const t = (elapsedMs % 2000) / 2000
   const prog = Math.min(1, elapsedMs / INTRO_DURATION_MS)
   const cx = rect.x + rect.w / 2
@@ -171,14 +299,16 @@ export function drawGameIntro(
 
   ctx.fillStyle = '#cbd5e1'
   ctx.font = `700 ${Math.max(18, Math.round(ch * 0.042))}px system-ui, sans-serif`
-  ctx.fillText(SHORT_SUB[gameId], cx, y0 + headerH * 0.78)
+  ctx.fillText(getLanguage() === 'pt' ? g.action : SHORT_SUB[gameId], cx, y0 + headerH * 0.78)
 
   const stageX = x0 + pad
   const stageY = y0 + headerH
   const stageW = cw - pad * 2
   const stageH = ch - headerH - footerH
   const floorY = stageY + stageH - Math.max(20, Math.round(stageH * 0.08))
-  const figH = Math.min(stageH * 0.68, stageW * 0.26)
+  const figH = Math.min(stageH * 0.66, stageW * 0.25)
+  const phase = Math.floor((elapsedMs % 6000) / 2000) as 0 | 1 | 2
+  const pt = getLanguage() === 'pt'
 
   ctx.fillStyle = '#080e1c'
   ctx.beginPath()
@@ -189,108 +319,212 @@ export function drawGameIntro(
   const p2X = stageX + stageW * 0.72
 
   if (gameId === 'pose-wall') {
-    const scale = 0.55 + 0.45 * t
-    const match = t > 0.35
+    // 3 real poses showcased in sequence: Star -> Overhead V -> Squat
+    const poses = [
+      { label: pt ? '1. ESTRELA' : '1. STAR POSE', lArmAngle: 2.35, rArmAngle: 0.78, lLegSpread: 0.44, rLegSpread: 0.44, crouch: 0 },
+      { label: pt ? '2. V AO ALTO' : '2. OVERHEAD V', lArmAngle: 2.05, rArmAngle: 1.09, lLegSpread: 0.22, rLegSpread: 0.22, crouch: 0 },
+      { label: pt ? '3. AGACHAMENTO' : '3. SQUAT', lArmAngle: 3.05, rArmAngle: 0.08, lLegSpread: 0.46, rLegSpread: 0.46, crouch: 0.85 },
+    ] as const
+    drawStepStrip(ctx, cx, stageY + 22, [poses[0].label, poses[1].label, poses[2].label], phase)
+    const cur = poses[phase]
+    const scale = 0.52 + 0.48 * t
+    const match = t > 0.3
     ctx.save()
     ctx.translate(p1X, floorY - figH * 0.48)
     ctx.scale(scale, scale)
     ctx.translate(-p1X, -(floorY - figH * 0.48))
-    drawStick(ctx, p1X, floorY, figH * 1.05, 'rgba(34,229,255,0.45)', { lArmAngle: 2.35, rArmAngle: 0.78, lLegSpread: 0.42, rLegSpread: 0.42 })
+    drawStick(ctx, p1X, floorY, figH * 1.06, 'rgba(255,216,77,0.52)', { ...cur, ghost: true })
     ctx.restore()
     drawStick(ctx, p1X, floorY, figH, P1, {
-      lArmAngle: match ? 2.35 : -2.2,
-      rArmAngle: match ? 0.78 : -0.9,
-      lLegSpread: match ? 0.42 : 0.2,
-      rLegSpread: match ? 0.42 : 0.2,
+      ...(match ? cur : { lArmAngle: -2.2, rArmAngle: -0.9, lLegSpread: 0.2, rLegSpread: 0.2, crouch: 0 }),
+      dots: ['hands', 'knees'],
     })
-    drawTag(ctx, p1X, stageY + 26, match ? 'HOLD STILL!' : 'FIT OUTLINE', match ? GOLD : P1)
+    drawTag(ctx, p1X, stageY + 52, match ? (pt ? 'SEGURA!' : 'HOLD STILL!') : (pt ? 'ENCAIXA!' : 'MATCH POSE'), match ? GOLD : P1)
     if (!solo) {
-      drawStick(ctx, p2X, floorY, figH, P2, { lArmAngle: 2.35, rArmAngle: 0.78, lLegSpread: 0.42, rLegSpread: 0.42 })
-      drawTag(ctx, p2X, stageY + 26, 'PASS +95', '#34d399')
+      drawStick(ctx, p2X, floorY, figH, P2, { ...cur, dots: ['hands', 'knees'] })
+      drawTag(ctx, p2X, stageY + 52, 'PASS +95', '#34d399')
     }
   } else if (gameId === 'laser-dodge') {
-    const beamActive = t > 0.45 && t < 0.8
-    const beamY = floorY - figH * 0.78
-    ctx.strokeStyle = RED
-    ctx.lineWidth = beamActive ? 8 : 3
+    // 3 phases: 1. Duck High Red -> 2. Jump Low Red -> 3. Grab Gold Counterattack
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. BAIXA (VERMELHO)', '2. SALTA (BAIXO)', '3. TOCA DOURADO'] : ['1. DUCK HIGH', '2. JUMP LOW', '3. GRAB GOLD'],
+      phase,
+    )
+    const beamActive = t > 0.35 && t < 0.82
+    const beamColor = phase === 2 ? GOLD : RED
+    const beamY = phase === 0 ? floorY - figH * 0.78 : phase === 1 ? floorY - figH * 0.2 : floorY - figH * 0.62
+    ctx.strokeStyle = beamColor
+    ctx.lineWidth = beamActive ? 9 : 3
     if (!beamActive) ctx.setLineDash([10, 8])
     ctx.beginPath()
     ctx.moveTo(stageX + 12, beamY)
     ctx.lineTo(stageX + stageW - 12, beamY)
     ctx.stroke()
     ctx.setLineDash([])
-    const duck = t > 0.35 && t < 0.85 ? 1 : 0
-    drawStick(ctx, p1X, floorY, figH, P1, { crouch: duck })
-    drawTag(ctx, p1X, stageY + 26, '▼ DUCK', RED)
+    const duck = phase === 0 && t > 0.28 && t < 0.86 ? 1 : 0
+    const jumpY = phase === 1 && t > 0.3 && t < 0.78 ? Math.sin(((t - 0.3) / 0.48) * Math.PI) * figH * 0.38 : 0
+    const grabGold = phase === 2 && t > 0.32
+    drawStick(ctx, p1X, floorY, figH, P1, {
+      crouch: duck,
+      jumpY,
+      lArmAngle: grabGold ? 1.85 : -2.2,
+      rArmAngle: grabGold ? 1.25 : -0.9,
+      dots: ['hands'],
+    })
+    drawTag(
+      ctx,
+      p1X,
+      stageY + 52,
+      phase === 0 ? (pt ? '▼ BAIXA-TE!' : '▼ DUCK!') : phase === 1 ? (pt ? '▲ SALTA!' : '▲ JUMP!') : (pt ? '⚡ CONTRA-ATAQUE!' : '⚡ COUNTERATTACK!'),
+      beamColor,
+    )
     if (!solo) {
-      const jumpY = t > 0.35 && t < 0.75 ? Math.sin(((t - 0.35) / 0.4) * Math.PI) * figH * 0.35 : 0
-      drawStick(ctx, p2X, floorY, figH, P2, { jumpY })
-      drawTag(ctx, p2X, stageY + 26, '▲ JUMP', P2)
+      drawStick(ctx, p2X, floorY, figH, P2, { crouch: duck, jumpY, dots: ['hands'] })
     }
-    drawTag(ctx, cx, stageY + stageH - 16, '⚡ GOLD = ATTACK', GOLD)
   } else if (gameId === 'rhythm-strike') {
-    const ringR = 16 + 38 * (1 - t)
-    const tx = p1X + figH * 0.34
-    const ty = floorY - figH * 0.72
-    ctx.strokeStyle = P1
-    ctx.lineWidth = 4
-    ctx.beginPath()
-    ctx.arc(tx, ty, 18, 0, Math.PI * 2)
-    ctx.stroke()
-    ctx.strokeStyle = '#ffffff'
-    ctx.beginPath()
-    ctx.arc(tx, ty, ringR, 0, Math.PI * 2)
-    ctx.stroke()
-    const hit = t > 0.8
-    drawStick(ctx, p1X, floorY, figH, P1, { punchDir: hit ? 1 : 0 })
-    drawTag(ctx, tx, ty - 34, hit ? 'PERFECT!' : 'STRIKE!', hit ? GOLD : P1)
-    if (!solo) {
-      drawStick(ctx, p2X, floorY, figH, P2, { punchDir: hit ? -1 : 0 })
-      drawTag(ctx, p2X, stageY + 26, 'ON THE BEAT', P2)
+    // 3 phases: 1. Punch Ring -> 2. Kick Low Ring -> 3. Duck Bar
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. SOCO NO ANEL', '2. PONTAPÉ BAIXO', '3. BAIXA NA BARRA'] : ['1. PUNCH RING', '2. KICK LOW', '3. DUCK BAR'],
+      phase,
+    )
+    const hit = t > 0.72
+    if (phase === 2) {
+      const barY = floorY - figH * 0.78
+      ctx.strokeStyle = GOLD
+      ctx.lineWidth = 8
+      ctx.beginPath()
+      ctx.moveTo(stageX + 16, barY)
+      ctx.lineTo(stageX + stageW - 16, barY)
+      ctx.stroke()
+      drawStick(ctx, p1X, floorY, figH, P1, { crouch: t > 0.35 ? 1 : 0, dots: ['hands', 'feet'] })
+      if (!solo) drawStick(ctx, p2X, floorY, figH, P2, { crouch: t > 0.35 ? 1 : 0, dots: ['hands', 'feet'] })
+    } else {
+      const ringR = 16 + 38 * (1 - t)
+      const tx = p1X + figH * 0.36
+      const ty = phase === 0 ? floorY - figH * 0.72 : floorY - figH * 0.34
+      ctx.strokeStyle = P1
+      ctx.lineWidth = 4
+      ctx.beginPath()
+      ctx.arc(tx, ty, 18, 0, Math.PI * 2)
+      ctx.stroke()
+      ctx.strokeStyle = '#ffffff'
+      ctx.beginPath()
+      ctx.arc(tx, ty, ringR, 0, Math.PI * 2)
+      ctx.stroke()
+      drawStick(ctx, p1X, floorY, figH, P1, {
+        punchDir: phase === 0 && hit ? 1 : 0,
+        kickDir: phase === 1 && hit ? 1 : 0,
+        dots: ['hands', 'feet'],
+      })
+      drawTag(ctx, tx, ty - 34, hit ? (pt ? 'PERFEITO!' : 'PERFECT!') : (pt ? 'ACERTA!' : 'STRIKE!'), hit ? GOLD : P1)
+      if (!solo) {
+        drawStick(ctx, p2X, floorY, figH, P2, {
+          punchDir: phase === 0 && hit ? -1 : 0,
+          kickDir: phase === 1 && hit ? -1 : 0,
+          dots: ['hands', 'feet'],
+        })
+      }
     }
   } else if (gameId === 'pose-copycat') {
-    const copied = t > 0.45
-    drawStick(ctx, p1X, floorY, figH, P1, { lArmAngle: 2.6, rArmAngle: 0.2, rLegSpread: 0.5 })
+    const poses = [
+      { lArmAngle: 2.55, rArmAngle: 0.25, rLegSpread: 0.5, lean: 0.14 },
+      { lArmAngle: 1.9, rArmAngle: 1.2, lLegSpread: 0.45, rLegSpread: 0.45, lean: 0 },
+      { lArmAngle: 3.1, rArmAngle: 0.7, lLegSpread: 0.35, crouch: 0.55, lean: -0.16 },
+    ] as const
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. FAZ UMA POSE', '2. PARCEIRO COPIA', '3. TROCAM DE VEZ'] : ['1. STRIKE POSE', '2. PARTNER COPIES', '3. SWAP TURNS'],
+      phase,
+    )
+    const cur = poses[phase]
+    const copied = t > 0.4
+    drawStick(ctx, p1X, floorY, figH, P1, { ...cur, dots: ['hands', 'knees'] })
     drawStick(ctx, p2X, floorY, figH, P2, {
-      lArmAngle: copied ? 2.6 : -2.2,
-      rArmAngle: copied ? 0.2 : -0.9,
-      rLegSpread: copied ? 0.5 : 0.2,
+      ...(copied ? cur : { lArmAngle: -2.2, rArmAngle: -0.9, rLegSpread: 0.2 }),
+      dots: ['hands', 'knees'],
     })
-    drawTag(ctx, p1X, stageY + 26, '1. FREEZE POSE', P1)
-    drawTag(ctx, p2X, stageY + 26, copied ? '2. MATCH!' : '2. COPY IT', copied ? '#34d399' : P2)
+    drawTag(ctx, p1X, stageY + 54, pt ? '1. BLOQUEIA POSE' : '1. LOCK POSE', P1)
+    drawTag(ctx, p2X, stageY + 54, copied ? (pt ? '2. IGUAL! +100' : '2. MATCH! +100') : (pt ? '2. COPIA!' : '2. COPY IT'), copied ? '#34d399' : P2)
   } else if (gameId === 'puppet-volley') {
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. TOQUE DE MÃO', '2. JOELHO / PÉ', '3. VÁRIAS BOLAS!'] : ['1. WRIST DRIVE', '2. KNEE / FOOT', '3. MULTI-BALL!'],
+      phase,
+    )
     ctx.strokeStyle = P1
     ctx.lineWidth = 5
     ctx.beginPath()
     ctx.moveTo(cx, floorY)
-    ctx.lineTo(cx, floorY - figH * 0.65)
+    ctx.lineTo(cx, floorY - figH * 0.62)
     ctx.stroke()
     const bx = p1X + (p2X - p1X) * t
-    const by = floorY - figH * 0.6 - Math.sin(t * Math.PI) * figH * 0.65
+    const by = floorY - figH * 0.58 - Math.sin(t * Math.PI) * figH * 0.62
     ctx.fillStyle = LIME
     ctx.beginPath()
     ctx.arc(bx, by, 14, 0, Math.PI * 2)
     ctx.fill()
-    drawStick(ctx, p1X, floorY, figH, P1, { rArmAngle: t < 0.25 ? 1.1 : -0.9 })
-    drawStick(ctx, p2X, floorY, figH, P2, { lArmAngle: t > 0.75 ? 2.0 : -2.2 })
-    drawTag(ctx, p1X, stageY + 26, 'HIT BALL', P1)
-    drawTag(ctx, cx, stageY + 26, 'OVER NET', LIME)
-    drawTag(ctx, p2X, stageY + 26, 'FIRST TO 5', P2)
-  } else if (gameId === 'avatar-brawl') {
-    const f1X = cx - 86 + Math.sin(t * Math.PI * 2) * 18
-    const f2X = cx + 86 - Math.sin(t * Math.PI * 2) * 18
-    const p1Punch = t > 0.2 && t < 0.45
-    const p2Kick = t > 0.65 && t < 0.9
-    drawStick(ctx, f1X, floorY, figH, P1, { punchDir: p1Punch ? 1 : 0, shield: p2Kick })
-    drawStick(ctx, f2X, floorY, figH, P2, { kickDir: p2Kick ? -1 : 0, shield: p1Punch })
-    if (p1Punch || p2Kick) {
+    if (phase === 2) {
+      const b2x = p2X - (p2X - p1X) * t
+      const b2y = floorY - figH * 0.55 - Math.sin(((t + 0.35) % 1) * Math.PI) * figH * 0.52
       ctx.fillStyle = GOLD
       ctx.beginPath()
-      ctx.arc(cx, floorY - figH * 0.6, 16, 0, Math.PI * 2)
+      ctx.arc(b2x, b2y, 12, 0, Math.PI * 2)
       ctx.fill()
     }
-    drawTag(ctx, f1X, stageY + 26, p1Punch ? 'PUNCH!' : p2Kick ? 'HANDS UP = BLOCK' : 'STEP TO MOVE', P1)
-    drawTag(ctx, f2X, stageY + 26, p2Kick ? 'KICK!' : p1Punch ? 'BLOCK!' : 'FIGHT!', P2)
+    drawStick(ctx, p1X, floorY, figH, P1, {
+      rArmAngle: phase !== 1 && t < 0.3 ? 1.15 : -0.9,
+      kickDir: phase === 1 && t < 0.3 ? 1 : 0,
+      dots: ['hands', 'knees', 'feet'],
+    })
+    drawStick(ctx, p2X, floorY, figH, P2, {
+      lArmAngle: t > 0.72 ? 2.0 : -2.2,
+      dots: ['hands', 'knees', 'feet'],
+    })
+  } else if (gameId === 'avatar-brawl') {
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. SOCA E AVANÇA', '2. CHUTA FORTE', '3. MÃOS = BLOQUEIO'] : ['1. PUNCH & ADVANCE', '2. POWER KICK', '3. HANDS = BLOCK'],
+      phase,
+    )
+    const lunge = phase < 2 ? Math.sin(t * Math.PI) * 34 : 0
+    const f1X = cx - 90 + lunge
+    const f2X = cx + 90 - (phase === 2 ? Math.sin(t * Math.PI) * 28 : 0)
+    const p1Punch = phase === 0 && t > 0.25 && t < 0.72
+    const p1Kick = phase === 1 && t > 0.25 && t < 0.72
+    const p1Block = phase === 2
+    const p2Punch = phase === 2 && t > 0.3 && t < 0.75
+    drawStick(ctx, f1X, floorY, figH, P1, {
+      punchDir: p1Punch ? 1 : 0,
+      kickDir: p1Kick ? 1 : 0,
+      shield: p1Block,
+      lArmAngle: p1Block ? 1.65 : -2.2,
+      rArmAngle: p1Block ? 1.45 : -0.9,
+      lean: p1Punch || p1Kick ? 0.16 : 0,
+      dots: ['hands', 'feet'],
+    })
+    drawStick(ctx, f2X, floorY, figH, P2, {
+      punchDir: p2Punch ? -1 : 0,
+      shield: p1Punch,
+      dots: ['hands', 'feet'],
+    })
+    if (p1Punch || p1Kick || p2Punch) {
+      ctx.fillStyle = GOLD
+      ctx.beginPath()
+      ctx.arc(cx, floorY - figH * 0.56, 18, 0, Math.PI * 2)
+      ctx.fill()
+    }
   } else if (gameId === 'lava-circle') {
     const erupt = t > 0.3
     const p1Out = t > 0.42
@@ -375,19 +609,41 @@ export function drawGameIntro(
     ctx.fill()
     drawTag(ctx, cx, stageY + 26, 'KEEP BALLS IN AIR!', GOLD)
   } else if (gameId === 'pose-memory') {
-    const showCard = t < 0.5
-    if (showCard) {
+    drawStepStrip(
+      ctx,
+      cx,
+      stageY + 22,
+      pt ? ['1. MEMORIZA 6 POSES', '2. CARTÃO VIRA', '3. REPETE AS POSES!'] : ['1. STUDY 6 POSES', '2. CARD FLIPS', '3. STRIKE FROM MEMORY'],
+      phase,
+    )
+    if (phase === 0) {
+      const miniPoses = [
+        { lArmAngle: 2.35, rArmAngle: 0.78 },
+        { lArmAngle: 2.0, rArmAngle: 1.1 },
+        { lArmAngle: 3.1, rArmAngle: 0.05 },
+        { lArmAngle: 2.6, rArmAngle: -0.9 },
+        { lArmAngle: -2.2, rArmAngle: 0.5 },
+        { lArmAngle: 1.8, rArmAngle: 1.3, crouch: 0.6 },
+      ]
       ctx.strokeStyle = P1
-      ctx.lineWidth = 2
+      ctx.lineWidth = 2.5
       for (let i = 0; i < 6; i++) {
         const col = i % 3
         const row = Math.floor(i / 3)
-        ctx.strokeRect(cx - 110 + col * 76, stageY + 46 + row * 56, 66, 46)
+        const bx = cx - 126 + col * 86
+        const by = stageY + 48 + row * 72
+        ctx.fillStyle = 'rgba(15,23,42,0.9)'
+        ctx.beginPath()
+        ctx.roundRect(bx, by, 76, 62, 10)
+        ctx.fill()
+        ctx.stroke()
+        drawStick(ctx, bx + 38, by + 54, 42, P1, { ...miniPoses[i], ghost: true })
       }
-      drawTag(ctx, cx, stageY + 26, '1. MEMORIZE 6 POSES', P1)
     } else {
-      drawStick(ctx, cx, floorY, figH, P1, { lArmAngle: 2.3, rArmAngle: 0.8 })
-      drawTag(ctx, cx, stageY + 26, '2. STRIKE FROM MEMORY!', '#34d399')
+      const poseIdx = phase === 1 ? 0 : 1
+      const pOpts = poseIdx === 0 ? { lArmAngle: 2.35, rArmAngle: 0.78, lLegSpread: 0.42, rLegSpread: 0.42 } : { lArmAngle: 2.05, rArmAngle: 1.1, crouch: 0.55 }
+      drawStick(ctx, cx, floorY, figH, P1, { ...pOpts, dots: ['hands', 'knees'] })
+      drawTag(ctx, cx, stageY + 54, pt ? 'POSE LEMBRADA! +1' : 'RECALLED! +1', '#34d399')
     }
   } else if (gameId === 'jump-tug') {
     const flagX = cx + Math.sin(t * Math.PI) * 52
@@ -424,7 +680,7 @@ export function drawGameIntro(
       ctx.fillStyle = GOLD
       ctx.shadowColor = GOLD
       ctx.shadowBlur = 18
-      ctx.fillText(`STARTING IN ${readyState.countdownDigit}…`, cx, footerTop + footerH * 0.42)
+      ctx.fillText(localizeCue(`STARTING IN ${readyState.countdownDigit}…`), cx, footerTop + footerH * 0.42)
       ctx.font = `italic 900 ${Math.round(stageH * 0.56)}px "Arial Black", Impact, system-ui, sans-serif`
       ctx.fillStyle = GOLD
       ctx.fillText(String(readyState.countdownDigit), cx, stageY + stageH * 0.52)
@@ -434,13 +690,19 @@ export function drawGameIntro(
       const p2Ready = readyState.lanes.P2.latched
       const msg = solo
         ? p1Ready
-          ? '✓ READY!'
-          : '✋ RAISE YOUR HAND TO START COUNTDOWN!'
+          ? getLanguage() === 'pt'
+            ? '✓ PRONTO!'
+            : '✓ READY!'
+          : `✋ ${tr('handUpToStart')}`
         : p1Ready && !p2Ready
-          ? 'P1 READY ✓  ·  ✋ P2 RAISE HAND TO START!'
+          ? getLanguage() === 'pt'
+            ? 'J1 PRONTO ✓  ·  ✋ J2 LEVANTA A MÃO!'
+            : 'P1 READY ✓  ·  ✋ P2 RAISE HAND TO START!'
           : !p1Ready && p2Ready
-            ? '✋ P1 RAISE HAND TO START!  ·  P2 READY ✓'
-            : '✋ BOTH PLAYERS: RAISE HAND TO START COUNTDOWN!'
+            ? getLanguage() === 'pt'
+              ? '✋ J1 LEVANTA A MÃO!  ·  J2 PRONTO ✓'
+              : '✋ P1 RAISE HAND TO START!  ·  P2 READY ✓'
+            : `✋ ${tr('bothHandsUpToStart')}`
       ctx.fillStyle = GOLD
       ctx.fillText(msg, cx, footerTop + footerH * 0.4)
     }

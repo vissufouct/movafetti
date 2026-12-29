@@ -1,7 +1,7 @@
 import type { Calibration } from '../core/calibration'
 import { NEUTRAL } from '../core/body'
 import { makeRng, shuffle } from '../core/rng'
-import { ARM_IDS, describe, SEGMENT_IDS, similarity, type Descriptor } from '../core/similarity'
+import { AR_POSE_OPTS, ARM_IDS, describe, SEGMENT_IDS, similarity, type Descriptor } from '../core/similarity'
 import type { Difficulty, FrameInput, Game, GameInput, Lane, PlayerFrame, Result } from '../core/types'
 import { LANES } from '../core/types'
 
@@ -105,7 +105,7 @@ function buildCard(round: number, rng: ReturnType<typeof makeRng>): MemoryPose[]
 export function validateMemoryPractice(frame: PlayerFrame | null, cal: Calibration): boolean {
   if (!frame || !frame.valid) return false
   const d = describe(frame.hold, 0.03 * cal.H).desc
-  const s = similarity(MEMORY_TIERS[0][1].desc, d, { segments: ['torso', ...ARM_IDS], minLimbs: 3 })
+  const s = similarity(MEMORY_TIERS[0][1].desc, d, { ...AR_POSE_OPTS, segments: ['torso', ...ARM_IDS], minLimbs: 3 })
   return s.valid && (s.score ?? 0) >= 65
 }
 
@@ -193,7 +193,11 @@ export const poseMemoryGame: Game<MemoryState, GameInput, MemoryConfig, MemoryEv
           let bestScore = -1
           for (let i = 0; i < prev.card.length; i++) {
             if (ls.matched[i]) continue
-            const sim = similarity(prev.card[i].desc, desc, { segments, minLimbs })
+            const sim = similarity(prev.card[i].desc, desc, {
+              ...AR_POSE_OPTS,
+              segments,
+              minLimbs: Math.min(minLimbs, AR_POSE_OPTS.minLimbs),
+            })
             if (sim.valid && sim.score !== null && sim.score >= threshold && sim.score > bestScore) {
               bestScore = sim.score
               bestIdx = i

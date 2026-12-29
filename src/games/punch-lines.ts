@@ -14,12 +14,13 @@ export const PUNCH_TUNING = {
   retractMs: 220,
   gapMs: { easy: 850, standard: 600, expert: 420 } as Record<Difficulty, number>,
   lineHalfH: 0.065,
-  bodyRadiusH: 0.06,
+  bodyRadiusH: 0.035,
+  tipRadiusH: 0.04,
   invulnMs: 900,
   /** Edge u-coordinate of a lane's playable space (in H units from neutralHipX). */
   edgeU: 0.55,
-  /** Reach fraction of a mid punch toward the middle (0.8 = 20% shorter). */
-  dodgeReach: 0.8,
+  /** Reach fraction of a mid punch toward the middle (1.12 = slightly past half of the player's arena). */
+  dodgeReach: 1.12,
   crouchBeamV: 0.78,
   crouchHeadAllowance: 0.1,
   jumpSweepV: 0.08,
@@ -63,6 +64,9 @@ export type PunchLaneState = {
   punchesTaken: number
   dodges: number
   invulnUntilMs: number
+  lastHitMs: number
+  lastHitV: number
+  lastHitSide: PunchSide
   nextSpawnMs: number
   index: number
   bag: PunchKind[]
@@ -86,10 +90,10 @@ function nextPunchBag(rng: ReturnType<typeof makeRng>, lowImpact: boolean): Punc
 }
 
 /**
- * Evaluate whether the player is touched by the active punch line:
- * - 'crouch' (high sweep): safe when nose + 0.10 H <= 0.78 H
- * - 'jump' (low sweep): safe when both ankles > 0.08 H
- * - 'dodge' (mid punch from left/right to middle): tests joints + torso/leg segments
+ * Evaluate whether the player is touched by the **actual fist tip** of the active punch:
+ * - 'crouch' (high sweep): hits only when the tip passes horizontally over an uncrouched head
+ * - 'jump' (low sweep): hits only when the tip passes horizontally over a grounded ankle
+ * - 'dodge' (mid punch from left/right): tests joints + torso/leg segments against the tip radius only
  */
 export function touchesPunchLine(
   line: PunchLine,
@@ -99,24 +103,31 @@ export function touchesPunchLine(
   if (!pf || !pf.valid) return null
   if (line.stretch <= 0.05) return false
 
+  const edge = PUNCH_TUNING.edgeU
+  const tipReach = PUNCH_TUNING.tipRadiusH + PUNCH_TUNING.bodyRadiusH
+
   if (line.kind === 'crouch') {
     if (!pf.j.nose.ok) return null
-    const v = toLocal(cal, pf.j.nose).v
-    return v + PUNCH_TUNING.crouchHeadAllowance > PUNCH_TUNING.crouchBeamV
+    const nose = toLocal(cal, pf.j.nose)
+    const tipU = line.side === 'left' ? -edge + 2 * edge * line.stretch : edge - 2 * edge * line.stretch
+    return Math.abs(nose.u - tipU) <= tipReach && nose.v + PUNCH_TUNING.crouchHeadAllowance > PUNCH_TUNING.crouchBeamV
   }
 
   if (line.kind === 'jump') {
     if (!pf.j.lAnkle.ok || !pf.j.rAnkle.ok) return null
-    const lv = toLocal(cal, pf.j.lAnkle).v
-    const rv = toLocal(cal, pf.j.rAnkle).v
-    return !(lv > PUNCH_TUNING.jumpSweepV && rv > PUNCH_TUNING.jumpSweepV)
+    const la = toLocal(cal, pf.j.lAnkle)
+    const ra = toLocal(cal, pf.j.rAnkle)
+    const tipU = line.side === 'left' ? -edge + 2 * edge * line.stretch : edge - 2 * edge * line.stretch
+    const lHit = Math.abs(la.u - tipU) <= tipReach && la.v <= PUNCH_TUNING.jumpSweepV
+    const rHit = Math.abs(ra.u - tipU) <= tipReach && ra.v <= PUNCH_TUNING.jumpSweepV
+    return lHit || rHit
   }
 
-  // 'dodge': stretches from outer edge toward middle, 20% shorter (dodgeReach = 0.8)
-  const edge = PUNCH_TUNING.edgeU
+  // 'dodge': only the actual fist tip (tipU ± tipRadiusH) counts — not the trailing beam
   const effStretch = line.stretch * PUNCH_TUNING.dodgeReach
-  const uMin = line.side === 'left' ? -edge : (1 - effStretch) * edge
-  const uMax = line.side === 'left' ? -(1 - effStretch) * edge : edge
+  const tipU = line.side === 'left' ? -(1 - effStretch) * edge : (1 - effStretch) * edge
+  const uMin = tipU - PUNCH_TUNING.tipRadiusH
+  const uMax = tipU + PUNCH_TUNING.tipRadiusH
   const padX = PUNCH_TUNING.bodyRadiusH
   const padY = PUNCH_TUNING.lineHalfH
 
@@ -176,6 +187,9 @@ export const punchLinesGame: Game<PunchState, GameInput, PunchConfig, PunchEvent
       punchesTaken: 0,
       dodges: 0,
       invulnUntilMs: -Infinity,
+      lastHitMs: -Infinity,
+      lastHitV: 0.55,
+      lastHitSide: 'left',
       nextSpawnMs: delayMs,
       index: 0,
       bag: nextPunchBag(rng, config.lowImpact),
@@ -260,13 +274,17 @@ export const punchLinesGame: Game<PunchState, GameInput, PunchConfig, PunchEvent
           line.stretch = 0
         }
 
-        if (!line.hitApplied && line.stretch > 0.2 && timeMs >= ls.invulnUntilMs) {
+        const isRetracting = timeMs >= line.retractStartMs
+        if (!line.hitApplied && !isRetracting && line.stretch > 0.2 && timeMs >= ls.invulnUntilMs) {
           const pf = latestFrame?.players[lane] ?? null
           const touched = touchesPunchLine(line, pf, prev.config.calibrations[lane])
           if (touched === true) {
             line.hitApplied = true
             ls.punchesTaken += 1
             ls.invulnUntilMs = timeMs + PUNCH_TUNING.invulnMs
+            ls.lastHitMs = timeMs
+            ls.lastHitV = line.v
+            ls.lastHitSide = line.side
             events.push({ type: 'hit', lane, punchesTaken: ls.punchesTaken })
           }
         }

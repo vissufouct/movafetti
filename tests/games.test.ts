@@ -81,6 +81,31 @@ describe('G1 · Pose Wall', () => {
     expect(replayed.lanes.P2.lives).toBe(3)
   })
 
+  it('passes walls reliably at 30 FPS camera cadence when engine ticks at 60 Hz', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = poseWallGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 11)
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const target = targetForLane(st, 'P1').desc
+
+    let tickCount = 0
+    for (let t = 16; t <= 4100; t += 16) {
+      tickCount++
+      // Only push a camera frame on every 2nd 60 Hz tick (~30 FPS)
+      const frames =
+        tickCount % 2 === 0
+          ? [frameFromActions(t, { action: 'relaxed', descriptor: target }, { action: 'relaxed' }, f1, f2)]
+          : []
+      st = poseWallGame.tick(st, { frames }, t, 16).state
+    }
+    expect(st.phase).toBe('feedback')
+    expect(st.lanes.P1.lastOutcome?.passed).toBe(true)
+    expect(st.lanes.P1.score).toBeGreaterThanOrEqual(90)
+    expect(st.lanes.P1.lives).toBe(3)
+    expect(st.lanes.P2.lastOutcome?.passed).toBe(false)
+    expect(st.lanes.P2.lives).toBe(2)
+  })
+
   it('has 8 authored skeletons with Low Impact variants for lunges & squat (A13)', () => {
     expect(WALL_POSES.length).toBe(8)
     for (const id of ['shallow-squat', 'left-lunge', 'right-lunge']) {
@@ -318,7 +343,7 @@ describe('G7 · Avatar Brawl & 1-Player Solo mode', () => {
     st.fighters.P1.x = 7.0
     st.fighters.P2.x = 9.0
     st.fighters.P1.cooldownUntilMs = -Infinity
-    st.fighters.P1.punchArmed = true
+    st.fighters.P1.rPunchArmed = true
     let res = undefined
     for (let i = 0; i < 12; i++) {
       t += 16
@@ -337,36 +362,47 @@ describe('G7 · Avatar Brawl & 1-Player Solo mode', () => {
     expect(st.finished).toBe(true)
   })
 
-  it('advances avatar forward when punching/kicking and retreats backward when slowing down', () => {
+  it('keeps avatars moving toward each other in the middle area and lets the hitter gain terrain', () => {
     const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
     let st = avatarBrawlGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 11)
-    const startX = st.fighters.P1.x
+    const initialGap = st.fighters.P2.x - st.fighters.P1.x
     const f1 = new TrackFilter('P1')
     const f2 = new TrackFilter('P2')
     let t = 0
-    // P1 throws a punch -> surges and advances forward
-    const p1PunchX = cal.P1.neutralHipX + 0.4 * cal.P1.H
-    for (let i = 0; i < 10; i++) {
+    // Even without attacking, both avatars walk toward each other to meet in the middle
+    for (let i = 0; i < 90; i++) {
       t += 16
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)
+      st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    const afterWalkGap = st.fighters.P2.x - st.fighters.P1.x
+    const midBeforeHits = (st.fighters.P1.x + st.fighters.P2.x) / 2
+    expect(afterWalkGap).toBeLessThan(initialGap - 1.0)
+    expect(Math.abs(midBeforeHits - BRAWL_TUNING.arenaCenterX)).toBeLessThan(0.6)
+
+    // P1 lands punches while P2 stays passive -> P2 gets knocked back and P1 gains terrain
+    const p1PunchX = cal.P1.neutralHipX + 0.4 * cal.P1.H
+    for (let i = 0; i < 70; i++) {
+      t += 16
+      // Alternate punch / retract so edge-triggered punches fire multiple times
+      const punching = i % 30 < 10
       const fr = frameFromActions(
         t,
-        { action: 'relaxed', override: { rWrist: { x: p1PunchX, y: cal.P1.neutralHipY - 0.25 * cal.P1.H } } },
+        punching
+          ? { action: 'relaxed', override: { rWrist: { x: p1PunchX, y: cal.P1.neutralHipY - 0.25 * cal.P1.H } } }
+          : { action: 'relaxed' },
         { action: 'relaxed' },
         f1,
         f2,
       )
       st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
     }
-    const peakX = st.fighters.P1.x
-    expect(peakX).toBeGreaterThan(startX + 0.4)
-
-    // P1 stops attacking for ~2.5 s -> momentum decays and avatar retreats backward
-    for (let i = 0; i < 160; i++) {
-      t += 16
-      const fr = frameFromActions(t, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)
-      st = avatarBrawlGame.tick(st, { frames: [fr] }, t, 16).state
-    }
-    expect(st.fighters.P1.x).toBeLessThan(peakX - 0.5)
+    const midAfterHits = (st.fighters.P1.x + st.fighters.P2.x) / 2
+    expect(st.fighters.P1.hitsLanded).toBeGreaterThanOrEqual(2)
+    expect(midAfterHits).toBeGreaterThan(midBeforeHits + 0.5)
+    // Fight still stays in the middle region of the arena
+    expect(st.fighters.P1.x).toBeGreaterThan(4.0)
+    expect(st.fighters.P2.x).toBeLessThan(13.8)
   })
 
   it('tracks a single player anywhere in frame and readies with one hand in 1-Player solo mode', () => {
@@ -404,6 +440,19 @@ describe('G8 · Lava Circle', () => {
       st = lavaCircleGame.tick(st, { frames: [fr] }, t, 16).state
     }
     expect(st.phase).toBe('warn')
+    expect([0, 1, 2]).toContain(st.lanes.P1.circleZone)
+    expect(st.lanes.P1.circleU).toBe(LAVA_TUNING.floorZones[st.lanes.P1.circleZone])
+
+    // Pin both lanes to center zone (1) to verify first-out scoring deterministically
+    st.lanes.P1.circleZone = 1
+    st.lanes.P1.circleU = 0
+    st.lanes.P2.circleZone = 1
+    st.lanes.P2.circleU = 0
+    st.lanes.P1.escapedAtMs = null
+    st.lanes.P2.escapedAtMs = null
+    st.roundWinner = null
+    st.lanes.P1.score = 0
+    st.lanes.P2.score = 0
 
     // P1 jumps/steps outside immediately while P2 stays inside -> P1 earns +1 first out!
     for (let i = 0; i < 15; i++) {
@@ -452,6 +501,79 @@ describe('G9 · Punch Lines', () => {
     const end = punchLinesGame.tick(st, { frames: [] }, PUNCH_TUNING.durationMs, 16)
     expect(end.result?.winner).toBe('P2')
   })
+
+  it('does not count a hit while the punch is retracting', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = punchLinesGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 7)
+    st = {
+      ...st,
+      lanes: {
+        ...st.lanes,
+        P1: {
+          ...st.lanes.P1,
+          active: {
+            id: 'P1-retract-1',
+            lane: 'P1',
+            kind: 'dodge',
+            side: 'left',
+            v: 0.55,
+            warnStartMs: 0,
+            extendStartMs: 100,
+            holdStartMs: 340,
+            retractStartMs: 700,
+            endMs: 920,
+            stretch: 0,
+            hitApplied: false,
+          },
+        },
+      },
+    }
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    for (let t = 16; t <= 940; t += 16) {
+      // Dodge clear until retractStartMs (700 ms), then step straight back into the retracting punch
+      const p1Action = t < 700 ? 'step-right' : 'relaxed'
+      const fr = frameFromActions(t, { action: p1Action }, { action: 'step-right' }, f1, f2)
+      st = punchLinesGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.punchesTaken).toBe(0)
+    expect(st.lanes.P1.dodges).toBe(1)
+  })
+
+  it('only counts hits from the actual fist tip, not the trailing beam behind it', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = punchLinesGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 7)
+    // High crouch sweep already extended past center (stretch = 0.95 -> tip is at far right edge, beam trails behind)
+    st = {
+      ...st,
+      lanes: {
+        ...st.lanes,
+        P1: {
+          ...st.lanes.P1,
+          active: {
+            id: 'P1-tip-only',
+            lane: 'P1',
+            kind: 'crouch',
+            side: 'left',
+            v: PUNCH_TUNING.crouchBeamV,
+            warnStartMs: 0,
+            extendStartMs: 100,
+            holdStartMs: 340,
+            retractStartMs: 700,
+            endMs: 920,
+            stretch: 1,
+            hitApplied: false,
+          },
+        },
+      },
+    }
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    // At t = 400 (hold phase, tip is at +edge far to the right of a centered player), standing at center should NOT be hit by the trailing beam
+    const fr = frameFromActions(400, { action: 'relaxed' }, { action: 'relaxed' }, f1, f2)
+    st = punchLinesGame.tick(st, { frames: [fr] }, 400, 16).state
+    expect(st.lanes.P1.punchesTaken).toBe(0)
+  })
 })
 
 describe('G10–G13 & Tournament Mode', () => {
@@ -490,7 +612,18 @@ describe('G10–G13 & Tournament Mode', () => {
     const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
     let st = skyJuggleGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal, timeLimitMs: 1000 }, 2)
     // Give P1 2 active balls and P2 0 active balls right before time up
-    st.lanes.P1.balls.push({ id: 'extra', tier: 1, u: 0.1, v: 0.9, vu: 0, vv: 0, cooldownUntilMs: -Infinity, alive: true })
+    st.lanes.P1.balls.push({
+      id: 'extra',
+      tier: 1,
+      u: 0.1,
+      v: 0.9,
+      vu: 0,
+      vv: 0,
+      wobblePhase: 0,
+      lastTapMs: -Infinity,
+      cooldownUntilMs: -Infinity,
+      alive: true,
+    })
     st.lanes.P2.balls = []
     const f1 = new TrackFilter('P1')
     const f2 = new TrackFilter('P2')

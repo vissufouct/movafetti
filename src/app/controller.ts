@@ -1,6 +1,6 @@
 import { AudioEngine } from '../audio/engine'
 import { AntiTeleportGuard, AutoScaleAdapter, computeDynamicRoi, OneEuroTrackFilter } from '../core/accuracy-lab'
-import { Calibrator, DriftMonitor, evaluateSpotLock, type Calibration, type CalPrompt, type SpotLockIssue, type SpotLockState } from '../core/calibration'
+import { Calibrator, DriftMonitor, evaluateSpotLock, type Calibration, type SpotLockIssue, type SpotLockState } from '../core/calibration'
 import { clock } from '../core/clock'
 import { ENGINE_TUNING, MatchEngine, type PauseReason } from '../core/engine'
 import { TrackFilter } from '../core/filter'
@@ -35,6 +35,7 @@ import {
 } from '../core/tournament'
 import { SoloCpuPartner } from '../core/cpu'
 import { CAMERA_PROFILES, profileToSettingsPatch, SettingsStore, type CameraProfile, type Settings } from '../core/settings'
+import { getDifficultyLabel, getGameMeta, getHowToPlayVoice, getPromptText, getSpotLockMessage, getUiStrings, t, type Language } from '../core/i18n'
 import { GAMES, UI } from '../core/strings'
 import {
   DIFFICULTIES,
@@ -82,6 +83,7 @@ import { MediaPipePoseProvider } from '../providers/mediapipe'
 import { buildSyntheticPose, SyntheticPoseProvider, SYNTH_H, SYNTH_W, type SyntheticAction } from '../providers/synthetic'
 import type { PoseProvider } from '../providers/types'
 import {
+  drawArenaWinnerBanner,
   drawCalibrationOverlay,
   drawGameOverlay,
   drawLiveSkeleton,
@@ -113,18 +115,6 @@ export type ScreenId =
 
 const IDLE_RELEASE_MS = 90_000
 const IDLE_WARN_MS = 80_000
-
-const PROMPT_TEXT: Record<Exclude<CalPrompt, null>, string> = {
-  'step-in': 'Step into your lane',
-  'step-back': 'Step back so head & ankles are visible',
-  'move-left': 'Move left',
-  'move-right': 'Move right',
-  'improve-lighting': 'Improve lighting',
-  'bend-elbows': 'Bend elbows slightly (reduced range)',
-  relax: 'Stand relaxed (1.5 s)',
-  'arms-wide': 'Spread arms wide (1 s)',
-  'hands-up': 'Raise both hands overhead (1 s)',
-}
 
 export class MotionPartyApp {
   private root: HTMLElement
@@ -252,6 +242,8 @@ export class MotionPartyApp {
   private hoverPreviewCanvas: HTMLCanvasElement | null = null
   private hoverPopover: HTMLElement | null = null
   private stopConfetti: (() => void) | null = null
+  private arenaCelebrateUntilMs: number | null = null
+  private arenaCelebrateResult: Result | null = null
 
   constructor(root: HTMLElement) {
     this.root = root
@@ -295,12 +287,16 @@ export class MotionPartyApp {
     this.root.append(stageWrap, this.uiLayer, this.topStrip, this.idleBanner, this.portraitBanner, this.diagBox, this.testDock)
 
     this.applySettingsClasses()
+    this.audio.setLanguage(this.settings.language)
     this.audio.setVolumes(this.settings.musicVolume, this.settings.sfxVolume, this.settings.muted)
     this.settingsStore.subscribe((s) => {
+      const langChanged = s.language !== this.settings.language
       this.settings = s
       this.applySettingsClasses()
+      this.audio.setLanguage(s.language)
       this.audio.setVolumes(s.musicVolume, s.sfxVolume, s.muted)
       this.renderTopStrip()
+      if (langChanged) this.renderUI()
     })
 
     this.camera.onStreamEnded(() => {
@@ -598,8 +594,12 @@ export class MotionPartyApp {
   }
 
   private go(next: ScreenId) {
-    if (this.screen === 'calibrate' && next !== 'calibrate') {
+    if ((this.screen === 'calibrate' || this.screen === 'intro') && next !== this.screen) {
       this.audio.stopSpeaking()
+    }
+    if (this.screen === 'play' && next !== 'play') {
+      this.arenaCelebrateUntilMs = null
+      this.arenaCelebrateResult = null
     }
     this.clearCircuitAutoNext()
     if (next !== 'settings' && next !== 'how-to-play') this.prevScreen = this.screen
@@ -720,7 +720,7 @@ export class MotionPartyApp {
       this.calQueue = [myLane]
       this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak(`${this.playerNameForLane(myLane)}, step into the center circle and raise your hand to lock your spot.`)
+      this.audio.speak(t('voiceSpotLockSolo'))
       return
     }
 
@@ -729,7 +729,7 @@ export class MotionPartyApp {
       this.calQueue = ['P1']
       this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak('Step into the center circle, then raise your hand to lock your spot.')
+      this.audio.speak(t('voiceSpotLockSolo'))
       return
     }
 
@@ -759,7 +759,7 @@ export class MotionPartyApp {
       this.calQueue = q
       this.calStage = 'spot-lock'
       this.go('calibrate')
-      this.audio.speak('Both players, step onto your spots with space between you, then raise your hands to confirm.')
+      this.audio.speak(t('voiceSpotLock2p'))
       return
     }
 
@@ -767,7 +767,7 @@ export class MotionPartyApp {
     this.calQueue = ['P1', 'P2']
     this.calStage = 'spot-lock'
     this.go('calibrate')
-    this.audio.speak('Both players, step onto your spots with space between you, then raise your hands to confirm.')
+    this.audio.speak(t('voiceSpotLock2p'))
   }
 
   private confirmSpotLockAndBeginCalibration() {
@@ -788,7 +788,7 @@ export class MotionPartyApp {
     this.calBipCount = 0
     this.audio.playSfx('ready')
     const firstLane = this.calQueue[0] ?? 'P1'
-    this.audio.speak(`Spots locked! ${this.playerNameForLane(firstLane)}, stand relaxed to calibrate.`)
+    this.audio.speak(t('voiceSpotsLocked', { name: this.playerNameForLane(firstLane) }))
     this.renderUI()
   }
 
@@ -800,9 +800,14 @@ export class MotionPartyApp {
     this.readiness.reset()
     this.lastCountdownDigit = null
     this.go('practice')
-    const g = GAMES[this.selectedGame]
-    const handCue = this.isSolo ? 'raise your hand' : 'both players raise a hand'
-    this.audio.speak(`Practice ${g.title}! ${g.practicePrompt} When you're ready, ${handCue} to start the match!`)
+    const g = getGameMeta(this.selectedGame)
+    this.audio.speak(
+      t('voicePracticeStart', {
+        game: g.title,
+        prompt: g.practicePrompt,
+        hand: this.isSolo ? t('voiceHandSolo') : t('voiceHand2p'),
+      }),
+    )
   }
 
   private introNext: 'auto' | 'ready' | 'home' | 'choose' = 'auto'
@@ -839,11 +844,19 @@ export class MotionPartyApp {
 
   private speakCircuitGamePrompt(prefix = '') {
     if (this.playMode !== 'circuit' || !this.circuit) return
-    const g = GAMES[this.selectedGame]
+    const g = getGameMeta(this.selectedGame)
     const num = this.circuit.index + 1
     const total = this.circuit.games.length
-    const handCue = this.isSolo ? 'Raise your hand to start!' : 'Both players, raise a hand to start!'
-    this.audio.speak(`${prefix}Game ${num} of ${total}: ${g.title}. ${g.action}. ${handCue}`)
+    this.audio.speak(
+      t('voiceCircuitGame', {
+        prefix,
+        num,
+        total,
+        game: g.title,
+        action: g.action,
+        hand: this.isSolo ? t('voiceHandSolo') : t('voiceHand2p'),
+      }),
+    )
   }
 
   private enterIntro(next: 'auto' | 'ready' | 'home' | 'choose' = 'auto') {
@@ -855,8 +868,14 @@ export class MotionPartyApp {
     this.readiness.reset()
     this.lastCountdownDigit = null
     this.go('intro')
+    const howToVoice = getHowToPlayVoice(this.selectedGame)
     if (this.playMode === 'circuit' && this.circuit && (next === 'ready' || this.introWaitForHand)) {
-      this.speakCircuitGamePrompt()
+      const num = this.circuit.index + 1
+      const total = this.circuit.games.length
+      const handCue = this.isSolo ? t('voiceHandSolo') : t('voiceHand2p')
+      this.audio.speak(`${t('voiceCircuitGame', { prefix: '', num, total, game: getGameMeta(this.selectedGame).title, action: howToVoice, hand: handCue })}`)
+    } else {
+      this.audio.speak(howToVoice)
     }
   }
 
@@ -899,9 +918,9 @@ export class MotionPartyApp {
     this.lastCountdownDigit = null
     this.go('ready')
     if (this.playMode === 'circuit' && this.circuit) {
-      this.speakCircuitGamePrompt(fromCalibration ? 'Calibration complete! ' : '')
+      this.speakCircuitGamePrompt(fromCalibration ? t('voiceCalCompletePrefix') : '')
     } else if (fromCalibration) {
-      this.audio.speak('Calibration complete! Hand up to start.')
+      this.audio.speak(t('voiceCalComplete'))
     }
   }
 
@@ -1307,15 +1326,15 @@ export class MotionPartyApp {
           this.spotLockLastIssue = issueKey
           this.spotLockSpokenAtMs = now
           if (spot.ok) {
-            this.audio.speak(soloSpot ? 'Great spot! Raise your hand to confirm.' : 'Great spacing! Both raise a hand to confirm.')
+            this.audio.speak(soloSpot ? t('voiceSpotOkSolo') : t('voiceSpotOk2p'))
           } else if (spot.issue === 'too-close') {
-            this.audio.speak('Too close! Step apart so your arms do not bump.')
+            this.audio.speak(t('voiceTooClose'))
           } else if (spot.issue === 'shift-left') {
-            this.audio.speak('Shift slightly left.')
+            this.audio.speak(t('voiceShiftLeft'))
           } else if (spot.issue === 'shift-right') {
-            this.audio.speak('Shift slightly right.')
+            this.audio.speak(t('voiceShiftRight'))
           } else if (spot.issue === 'step-back') {
-            this.audio.speak('Step back slightly.')
+            this.audio.speak(t('voiceStepBack'))
           }
         }
 
@@ -1374,7 +1393,7 @@ export class MotionPartyApp {
             this.calSpokeHold = false
             this.calBipCount = 0
             this.audio.playSfx('ready')
-            this.audio.speak(`${this.playerNameForLane(activeLane)}, stand relaxed.`)
+            this.audio.speak(t('voiceStandRelaxed', { name: this.playerNameForLane(activeLane) }))
             this.renderUI()
           }
         } else {
@@ -1391,7 +1410,7 @@ export class MotionPartyApp {
       if (st.phase !== 'done') {
         if (st.progress > 0.05 && !this.calSpokeHold) {
           this.calSpokeHold = true
-          this.audio.speak('Hold still')
+          this.audio.speak(t('voiceHoldStill'))
         }
         const expectedBips = st.progress >= 0.75 ? 3 : st.progress >= 0.5 ? 2 : st.progress >= 0.25 ? 1 : 0
         if (expectedBips > this.calBipCount) {
@@ -1410,9 +1429,9 @@ export class MotionPartyApp {
         this.calSpokeHold = false
         this.calBipCount = 0
         if (st.phase === 'wide') {
-          this.audio.speak(st.reduced ? 'Bend elbows slightly' : 'Arms wide')
+          this.audio.speak(st.reduced ? t('voiceBendElbows') : t('voiceArmsWide'))
         } else if (st.phase === 'overhead') {
-          this.audio.speak('Hands overhead')
+          this.audio.speak(t('voiceHandsOverhead'))
         }
       }
 
@@ -1436,7 +1455,12 @@ export class MotionPartyApp {
           const nextLane = this.calQueue[0]
           this.calStage = 'wait-hand'
           this.calWaitHandMs = 0
-          this.audio.speak(`${this.playerNameForLane(activeLane)} ready! ${this.playerNameForLane(nextLane)}, raise your hand to calibrate.`)
+          this.audio.speak(
+            t('voiceNextPlayerCal', {
+              prev: this.playerNameForLane(activeLane),
+              next: this.playerNameForLane(nextLane),
+            }),
+          )
           this.renderUI()
         } else if (this.isOnline) {
           this.audio.speak('Calibration complete!')
@@ -1491,11 +1515,7 @@ export class MotionPartyApp {
       const allPracticed = this.isSolo ? this.practiceDone.P1 : this.practiceDone.P1 && this.practiceDone.P2
       if (allPracticed && !this.practiceSpokeReady) {
         this.practiceSpokeReady = true
-        this.audio.speak(
-          this.isSolo
-            ? 'Nice! Raise your hand whenever you are ready to start!'
-            : 'Nice! Both players raise a hand when you are ready to start!',
-        )
+        this.audio.speak(this.isSolo ? t('voicePracticeDoneSolo') : t('voicePracticeDone2p'))
       }
       // Hands-free start from Practice: after 1.5 s grace window, both players raise a hand to trigger 3-2-1 countdown!
       if (now - this.practiceEnteredMs >= 1500) {
@@ -1563,6 +1583,16 @@ export class MotionPartyApp {
     }
 
     if (this.screen === 'play' && this.engine) {
+      // Hold on the live arena briefly while confetti & rising positive emojis celebrate the winner
+      if (this.arenaCelebrateUntilMs !== null) {
+        if (now >= this.arenaCelebrateUntilMs) {
+          this.arenaCelebrateUntilMs = null
+          this.arenaCelebrateResult = null
+          this.go('result')
+        }
+        return
+      }
+
       const rep = this.laneTracker.report
       const trackingOk = this.isOnline
         ? Boolean(this.lastFrame?.players[this.onlineLocalLane]?.valid && now - this.lastSampleMs <= ENGINE_TUNING.gapPauseMs)
@@ -1576,7 +1606,7 @@ export class MotionPartyApp {
           this.engine.pause('lane-ambiguous', UI.returnToSide)
           this.engine.requestResume(true)
           this.audio.stopMusic()
-          if (this.playMode === 'circuit') this.audio.speak('Paused. Return to your side to resume.')
+          if (this.playMode === 'circuit') this.audio.speak(t('voicePausedLane'))
           this.renderUI()
         } else if (now - this.lastGoodTrackingMs > ENGINE_TUNING.gapPauseMs) {
           const who = this.isOnline
@@ -1590,7 +1620,7 @@ export class MotionPartyApp {
           this.engine.pause('tracking-gap', `${who}: step clearly into your lane.`)
           this.engine.requestResume(true)
           this.audio.stopMusic()
-          if (this.playMode === 'circuit') this.audio.speak('Paused. Step back into view to resume.')
+          if (this.playMode === 'circuit') this.audio.speak(t('voicePausedGap'))
           this.renderUI()
         }
 
@@ -1649,11 +1679,30 @@ export class MotionPartyApp {
             standings: this.circuit ? { ...this.circuit.standings } : undefined,
           })
         }
-        this.go('result')
+        this.startArenaCelebration(this.engine.result, now)
       } else if (this.engine.phase !== 'playing') {
         this.updateLiveOverlayText()
       }
     }
+  }
+
+  private arenaWinnerTarget(res: Result): 'left' | 'right' | 'both' {
+    if (this.isPureSolo) return 'both'
+    if (res.winner === 'P1') return 'left'
+    if (res.winner === 'P2') return 'right'
+    return 'both'
+  }
+
+  private startArenaCelebration(res: Result, nowMs: number) {
+    this.audio.stopMusic()
+    this.stopConfetti?.()
+    const target = this.arenaWinnerTarget(res)
+    this.stopConfetti = launchWinnerConfetti(this.root, target, this.settings.reducedMotion, {
+      emojis: true,
+      secondBurst: true,
+    })
+    this.arenaCelebrateResult = res
+    this.arenaCelebrateUntilMs = nowMs + (this.settings.reducedMotion ? 900 : 2600)
   }
 
   private replayActiveGameCues() {
@@ -1772,6 +1821,22 @@ export class MotionPartyApp {
         P1: this.calibrations.P1,
         P2: this.isSolo ? this.cpuPartner.calibration : this.calibrations.P2!,
       })
+      if (this.arenaCelebrateUntilMs !== null && this.arenaCelebrateResult) {
+        const res = this.arenaCelebrateResult
+        const target = this.arenaWinnerTarget(res)
+        const isPt = this.settings.language === 'pt'
+        const accent = target === 'left' ? '#22e5ff' : target === 'right' ? '#ff8a1f' : '#ffd84d'
+        const banner = this.isPureSolo
+          ? `🏆 ${isPt ? 'GRANDE JOGADA!' : 'GREAT RUN!'}`
+          : res.winner === 'P1'
+            ? `🏆 ${this.playerNameForLane('P1')} ${isPt ? 'VENCEU!' : 'WINS!'}`
+            : res.winner === 'P2'
+              ? `🏆 ${this.playerNameForLane('P2')} ${isPt ? 'VENCEU!' : 'WINS!'}`
+              : res.winner === 'team-success'
+                ? `🏆 ${isPt ? 'VITÓRIA EM EQUIPA!' : 'TEAM VICTORY!'}`
+                : `🤝 ${isPt ? 'EMPATE!' : 'DRAW!'}`
+        drawArenaWinnerBanner(rc.ctx, rect, target, banner, accent)
+      }
     }
   }
 
@@ -1795,17 +1860,23 @@ export class MotionPartyApp {
     if (testOn) {
       parts.push(`<span class="badge badge-test" data-testid="test-mode-badge">TEST MODE · SYNTHETIC POSES</span>`)
     } else if (camOn) {
-      parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>Camera on</span>`)
-      parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="Stop camera">Stop camera</button>`)
+      parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>${t('cameraOn')}</span>`)
+      parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="${t('stopCamera')}">${t('stopCamera')}</button>`)
     }
     parts.push(
-      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${this.settings.muted ? 'Unmute audio' : 'Mute audio'}">${this.settings.muted ? '🔇 Muted' : '🔊 Sound'}</button>`,
+      `<button class="icon-btn" data-top="lang" aria-label="Switch language" title="Switch language (English / Português)">🌐 ${this.settings.language.toUpperCase()}</button>`,
+    )
+    parts.push(
+      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${this.settings.muted ? 'Unmute audio' : 'Mute audio'}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
     )
     if (this.screen === 'play') {
       parts.push(`<button class="icon-btn" data-top="pause" aria-label="Pause match">⏸ Pause</button>`)
     }
     this.topStrip.innerHTML = parts.join('')
     this.topStrip.querySelector('[data-top="stop-cam"]')?.addEventListener('click', () => this.stopCameraOnly())
+    this.topStrip.querySelector('[data-top="lang"]')?.addEventListener('click', () => {
+      this.settingsStore.update({ language: this.settings.language === 'en' ? 'pt' : 'en' })
+    })
     this.topStrip.querySelector('[data-top="mute"]')?.addEventListener('click', () => {
       this.settingsStore.update({ muted: !this.settings.muted })
     })
@@ -1887,12 +1958,12 @@ export class MotionPartyApp {
       const el = this.uiLayer.querySelector('[data-cal="active"]')
       if (el && activeLane) {
         if (this.calStage === 'spot-lock') {
-          el.textContent = this.spotLockState?.message ?? 'Step onto your spots, then raise your hand to confirm'
+          el.textContent = getSpotLockMessage(this.spotLockState?.issue ?? 'need-players', this.isSolo || this.isOnline)
         } else if (this.calStage === 'wait-hand') {
-          el.textContent = `${this.playerNameForLane(activeLane)}: Raise one hand above shoulder to calibrate next`
+          el.textContent = `${this.playerNameForLane(activeLane)}: ${t('raiseHandNext')}`
         } else {
           const s = this.calibrators[activeLane].status()
-          el.textContent = `${this.playerNameForLane(activeLane)}: ${s.prompt ? PROMPT_TEXT[s.prompt] : 'Hold still'} (${Math.round(s.progress * 100)}%)`
+          el.textContent = `${this.playerNameForLane(activeLane)}: ${s.prompt ? getPromptText(s.prompt) : t('voiceHoldStill')} (${Math.round(s.progress * 100)}%)`
         }
       }
     } else if (this.screen === 'play' && this.engine) {
@@ -2077,46 +2148,47 @@ export class MotionPartyApp {
   }
 
   private renderHome() {
+    const ui = getUiStrings()
     const wrap = document.createElement('div')
     wrap.className = 'screen'
     wrap.innerHTML = `
       <div class="container">
         <div class="hero">
           <div>
-            <h1 class="display-title">${UI.appName}</h1>
-            <p style="font-weight:800;color:var(--text);margin:4px 0 2px;">${UI.tagline}</p>
-            <p style="margin:0;">${UI.subtitle}</p>
+            <h1 class="display-title">${ui.appName}</h1>
+            <p style="font-weight:800;color:var(--text);margin:4px 0 2px;">${ui.tagline}</p>
+            <p style="margin:0;">${ui.subtitle}</p>
           </div>
           <div class="nav-actions">
             <div class="seg-group" role="group" aria-label="Number of players">
-              <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">1 Player</button>
-              <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">2 Players</button>
+              <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">${t('players1')}</button>
+              <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">${t('players2')}</button>
             </div>
             ${
               this.playerCount === 1
                 ? `<div class="seg-group" role="group" aria-label="Solo play style">
-                    <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">Pure Solo</button>
-                    <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">Vs Computer</button>
+                    <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">${t('pureSolo')}</button>
+                    <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">${t('vsComputer')}</button>
                   </div>`
                 : ''
             }
-            <button class="btn btn-primary" data-autofocus data-act="quick">Quick Play</button>
-            <button class="btn btn-accent" data-act="circuit">Party Circuit</button>
-            <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 Tournament</button>
-            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);">🌐 Play Online</button>
-            <button class="btn" data-act="how">How to Play</button>
-            <button class="btn" data-act="settings">Settings</button>
+            <button class="btn btn-primary" data-autofocus data-act="quick">${t('quickPlay')}</button>
+            <button class="btn btn-accent" data-act="circuit">${t('partyCircuit')}</button>
+            <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
+            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);">🌐 ${t('onlineRoom')}</button>
+            <button class="btn" data-act="how">${t('howToPlay')}</button>
+            <button class="btn" data-act="settings">${t('settings')}</button>
           </div>
         </div>
 
         <div class="privacy-banner">
-          <span><strong>100% On-Device Privacy:</strong> ${UI.privacyNotice}</span>
-          <button class="btn" data-act="camera-setup">${this.camera.isActive ? 'Camera Setup' : 'Enable Camera'}</button>
+          <span><strong>100% On-Device Privacy:</strong> ${ui.privacyNotice}</span>
+          <button class="btn" data-act="camera-setup">${this.camera.isActive ? t('cameraSetup') : t('enableCamera')}</button>
         </div>
 
         <div class="game-grid" role="list">
           ${GAME_ORDER.map((id) => {
-            const g = GAMES[id]
+            const g = getGameMeta(id)
             return `<div class="game-card" role="listitem" data-game="${id}" tabindex="0">
               <div class="game-card-art">${gameDiagramSvg(id)}</div>
               <div class="game-card-header">
@@ -2125,8 +2197,8 @@ export class MotionPartyApp {
               </div>
               <div>${g.action}</div>
               <div class="game-card-meta">
-                <span>Win: ${g.finish}</span>
-                <button class="btn game-demo-btn" type="button" data-demo="${id}" aria-label="Watch ${g.title} demo">▶ Watch Demo</button>
+                <span>${g.finish}</span>
+                <button class="btn game-demo-btn" type="button" data-demo="${id}" aria-label="${t('watchDemo')} ${g.title}">▶ ${t('watchDemo')}</button>
               </div>
             </div>`
           }).join('')}
@@ -2324,11 +2396,11 @@ export class MotionPartyApp {
             <div class="row" style="gap:14px;">
               <label class="toggle-label">
                 <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
-                Warm-Up Practice (try move, then raise hands to start)
+                ${t('warmUpPractice')}
               </label>
               <label class="toggle-label">
                 <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
-                Low Impact (no jumps or kicks)
+                ${t('lowImpact')}
               </label>
             </div>
           </div>
@@ -2530,7 +2602,7 @@ export class MotionPartyApp {
 
         <div class="panel">
           <div class="row" style="margin-bottom:10px;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);gap:10px;">
-            <strong>Random Games per Match (Odd):</strong>
+            <strong>${t('randomGamesPerMatch')}</strong>
             <div class="seg-group" role="group" aria-label="Random games per match">
               ${[1, 3, 5, 7, 9, 11]
                 .map(
@@ -2541,12 +2613,12 @@ export class MotionPartyApp {
             </div>
             <label class="row" style="gap:6px;">
               <input type="number" min="1" max="${Math.max(1, maxOdd)}" step="2" value="${Math.max(1, gamesPerMatch)}" data-tgpm-input aria-label="Odd number of random games per match" style="width:68px;padding:6px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--border);text-align:center;" ${selCount === 0 ? 'disabled' : ''} />
-              <span style="font-size:13px;color:var(--muted);">odd only · always decides a winner</span>
+              <span style="font-size:13px;color:var(--muted);">${t('oddOnlyHint')}</span>
             </label>
           </div>
 
           <div class="row" style="margin-bottom:12px;padding:12px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
-            <strong>Time per Game:</strong>
+            <strong>${t('timePerGame')}</strong>
             <div class="seg-group" role="group" aria-label="Time per game in seconds">
               ${[30, 45, 60, 90]
                 .map(
@@ -2583,22 +2655,22 @@ export class MotionPartyApp {
 
           <div class="row-between">
             <div class="row">
-              <strong>Difficulty:</strong>
+              <strong>${t('difficulty')}:</strong>
               <div class="seg-group" role="group" aria-label="Difficulty">
                 ${DIFFICULTIES.map(
                   (d) =>
-                    `<button class="seg-btn" type="button" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${d[0].toUpperCase() + d.slice(1)}</button>`,
+                    `<button class="seg-btn" type="button" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${getDifficultyLabel(d)}</button>`,
                 ).join('')}
               </div>
             </div>
             <div class="row" style="gap:14px;">
               <label class="toggle-label">
                 <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
-                Warm-Up Practice (try move, then raise hands to start)
+                ${t('warmUpPractice')}
               </label>
               <label class="toggle-label">
                 <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
-                Low Impact (no jumps or kicks)
+                ${t('lowImpact')}
               </label>
             </div>
           </div>
@@ -2877,12 +2949,18 @@ export class MotionPartyApp {
   private renderSetup() {
     const camReady = (this.camera.isActive || Boolean(this.synthetic)) && Boolean(this.provider?.status().ready)
     const activeProfile = this.settings.cameraProfile
-    const profileMeta = CAMERA_PROFILES.find((p) => p.id === activeProfile) ?? CAMERA_PROFILES[0]
     const profileIcons: Record<CameraProfile, string> = {
       'small-room': '🏠',
       'full-room': '🏟️',
       'fast-device': '⚡',
     }
+    const profileLabel = (id: CameraProfile) =>
+      id === 'small-room' ? t('profileSmallRoom') : id === 'full-room' ? t('profileFullRoom') : t('profileFastDevice')
+    const profileDesc = (id: CameraProfile) =>
+      id === 'small-room' ? t('profileSmallRoomDesc') : id === 'full-room' ? t('profileFullRoomDesc') : t('profileFastDeviceDesc')
+    const profileBadge = (id: CameraProfile) =>
+      id === 'small-room' ? t('profileSmallRoomBadge') : id === 'full-room' ? t('profileFullRoomBadge') : t('profileFastDeviceBadge')
+
     const overlay = document.createElement('div')
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
@@ -2890,9 +2968,9 @@ export class MotionPartyApp {
       ${
         !camReady
           ? `<div class="stage-card" style="max-width:640px;">
-              <h2 class="display-title" style="margin:0 0 6px;">Camera Setup</h2>
+              <h2 class="display-title" style="margin:0 0 6px;">${t('cameraSetup')}</h2>
               <p style="margin:0 0 16px;color:var(--muted);font-size:14px;">
-                100% private on your device — no video is ever recorded or sent.
+                ${t('privacyShort')}
               </p>
               ${
                 this.cameraError
@@ -2910,7 +2988,7 @@ export class MotionPartyApp {
                   : ''
               }
               <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">
-                Choose your space
+                ${t('chooseYourSpace')}
               </div>
               <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:18px;">
                 ${CAMERA_PROFILES.map((p) => {
@@ -2923,20 +3001,20 @@ export class MotionPartyApp {
                       style="text-align:left;padding:12px 14px;border-radius:14px;cursor:pointer;border:2px solid ${selected ? 'var(--p1)' : 'rgba(148,163,184,0.28)'};background:${selected ? 'rgba(34,229,255,0.12)' : 'rgba(15,23,42,0.75)'};color:#f8fafc;display:flex;flex-direction:column;gap:4px;"
                     >
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                        <strong style="font-size:15px;">${profileIcons[p.id]} ${p.label}</strong>
-                        ${selected ? `<span style="font-size:11px;font-weight:900;color:var(--p1);">ACTIVE</span>` : `<span style="font-size:10px;font-weight:700;color:var(--muted);">${p.badge}</span>`}
+                        <strong style="font-size:15px;">${profileIcons[p.id]} ${profileLabel(p.id)}</strong>
+                        ${selected ? `<span style="font-size:11px;font-weight:900;color:var(--p1);">${t('activeBadge')}</span>` : `<span style="font-size:10px;font-weight:700;color:var(--muted);">${profileBadge(p.id)}</span>`}
                       </div>
-                      <span style="font-size:12px;color:#cbd5e1;line-height:1.35;">${p.shortDesc}</span>
+                      <span style="font-size:12px;color:#cbd5e1;line-height:1.35;">${profileDesc(p.id)}</span>
                     </button>
                   `
                 }).join('')}
               </div>
               <div class="row" style="gap:10px;">
                 <button class="btn btn-primary" data-autofocus data-act="enable-cam" ${this.loadingModel ? 'disabled' : ''}>
-                  ${this.loadingModel ? 'Getting camera ready…' : this.cameraError ? 'Retry Camera' : 'Enable Camera'}
+                  ${this.loadingModel ? t('gettingCameraReady') : this.cameraError ? t('retryCamera') : t('enableCamera')}
                 </button>
-                <button class="btn" data-act="how">How to Play</button>
-                <button class="btn" data-act="back">Back</button>
+                <button class="btn" data-act="how">${t('howToPlay')}</button>
+                <button class="btn" data-act="back">${t('back')}</button>
                 ${
                   __TEST_MODE_ALLOWED__
                     ? `<button class="btn" data-act="synth" style="border-color:#fbbf24;color:#fef3c7;margin-left:auto;">Dev: Synthetic Test Mode</button>`
@@ -2951,7 +3029,7 @@ export class MotionPartyApp {
         <div class="seg-group" aria-label="Room profile">
           ${CAMERA_PROFILES.map(
             (p) =>
-              `<button class="seg-btn" style="min-height:36px;padding:4px 12px;font-size:13px;" data-profile="${p.id}" aria-pressed="${p.id === activeProfile}">${profileIcons[p.id]} ${p.label}</button>`,
+              `<button class="seg-btn" style="min-height:36px;padding:4px 12px;font-size:13px;" data-profile="${p.id}" aria-pressed="${p.id === activeProfile}">${profileIcons[p.id]} ${profileLabel(p.id)}</button>`,
           ).join('')}
         </div>
         ${
@@ -2961,9 +3039,9 @@ export class MotionPartyApp {
                 .join('')}</select>`
             : ''
         }
-        <span style="font-size:13px;color:var(--muted);">${profileMeta.shortDesc}</span>
-        ${camReady ? `<button class="btn btn-primary" data-autofocus data-act="go-cal">Start Calibration</button>` : ''}
-        <button class="btn" data-act="back">Back</button>
+        <span style="font-size:13px;color:var(--muted);">${profileDesc(activeProfile)}</span>
+        ${camReady ? `<button class="btn btn-primary" data-autofocus data-act="go-cal">${t('startCalibration')}</button>` : ''}
+        <button class="btn" data-act="back">${t('back')}</button>
       </div>
     `
     this.bindZoomRail(overlay)
@@ -3017,10 +3095,10 @@ export class MotionPartyApp {
           <input type="checkbox" data-cal-toggle="smallRoom" ${this.settings.smallRoom ? 'checked' : ''} />
           Small Room
         </label>
-        ${this.calStage === 'spot-lock' ? `<button class="btn btn-primary" data-autofocus data-act="confirm-spots">Confirm Spots Now</button>` : ''}
-        ${this.calStage === 'wait-hand' ? `<button class="btn btn-primary" data-autofocus data-act="start-next-cal">Start ${name} Now</button>` : ''}
-        <button class="btn" data-act="restart-cal">Reset</button>
-        <button class="btn" data-act="back">Back</button>
+        ${this.calStage === 'spot-lock' ? `<button class="btn btn-primary" data-autofocus data-act="confirm-spots">${t('confirmSpotsNow')}</button>` : ''}
+        ${this.calStage === 'wait-hand' ? `<button class="btn btn-primary" data-autofocus data-act="start-next-cal">${t('startNextCal', { name })}</button>` : ''}
+        <button class="btn" data-act="restart-cal">${t('reset')}</button>
+        <button class="btn" data-act="back">${t('back')}</button>
       </div>
     `
     this.bindZoomRail(overlay)
@@ -3045,20 +3123,20 @@ export class MotionPartyApp {
   }
 
   private renderPractice() {
-    const g = GAMES[this.selectedGame]
+    const g = getGameMeta(this.selectedGame)
     const readyToProceed = this.isSolo ? this.practiceDone.P1 : this.practiceDone.P1 && this.practiceDone.P2
     const overlay = document.createElement('div')
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
       <div class="lane-error-row" style="${this.isSolo ? 'grid-template-columns:1fr;max-width:560px;' : ''}">
-        <div class="lane-alert p1">P1 Practice: ${this.practiceDone.P1 ? 'Done ✓ — Raise hand when ready!' : g.practicePrompt}</div>
-        ${this.isSolo ? '' : `<div class="lane-alert p2">P2 Practice: ${this.practiceDone.P2 ? 'Done ✓ — Raise hand when ready!' : g.practicePrompt}</div>`}
+        <div class="lane-alert p1">P1: ${this.practiceDone.P1 ? t('doneRaiseHand') : g.practicePrompt}</div>
+        ${this.isSolo ? '' : `<div class="lane-alert p2">P2: ${this.practiceDone.P2 ? t('doneRaiseHand') : g.practicePrompt}</div>`}
       </div>
       <div></div>
       <div class="stage-bottom-bar">
-        <span><strong>WARM-UP PRACTICE: ${g.title}</strong> — Try the move (no points counted), then <strong>${this.isSolo ? 'raise your hand' : 'both raise a hand'}</strong> when ready!</span>
-        <button class="btn btn-primary" data-autofocus data-act="skip">${readyToProceed ? 'Start Match Now' : 'Skip Practice'}</button>
-        <button class="btn" data-act="recal">Recalibrate</button>
+        <span><strong>${t('warmUpBanner')}: ${g.title}</strong> — ${g.practicePrompt}</span>
+        <button class="btn btn-primary" data-autofocus data-act="skip">${readyToProceed ? t('startMatchNow') : t('skipPractice')}</button>
+        <button class="btn" data-act="recal">${t('recalibrate')}</button>
       </div>
     `
     overlay.querySelector('[data-act="skip"]')?.addEventListener('click', () => this.startMatch(this.copycatSwapStarter))
@@ -3127,11 +3205,11 @@ export class MotionPartyApp {
       <div></div>
       <div class="stage-bottom-bar">
         <span><strong>${g.title}</strong> — ${this.isSolo ? 'Raise one hand above shoulder' : 'Both players raise one hand above shoulder'}, or press Start / Enter.</span>
-        <button class="btn btn-primary" data-autofocus data-act="start">Start Match</button>
-        <button class="btn" data-act="try-practice">Practice</button>
-        <button class="btn" data-act="replay-intro">Watch Demo</button>
-        <button class="btn" data-act="recal">Recalibrate</button>
-        <button class="btn" data-act="back">Back</button>
+        <button class="btn btn-primary" data-autofocus data-act="start">${t('startMatch')}</button>
+        <button class="btn" data-act="try-practice">${t('practiceBtn')}</button>
+        <button class="btn" data-act="replay-intro">${t('watchDemo')}</button>
+        <button class="btn" data-act="recal">${t('recalibrate')}</button>
+        <button class="btn" data-act="back">${t('back')}</button>
       </div>
     `
     overlay.querySelector('[data-act="start"]')?.addEventListener('click', () => this.manualStartReady())
@@ -3378,7 +3456,7 @@ export class MotionPartyApp {
             !this.isOnline
               ? `<div style="margin:14px auto 4px;max-width:460px;padding:10px 14px;border-radius:12px;background:rgba(52,211,153,0.12);border:1.5px solid rgba(52,211,153,0.55);text-align:center;">
                   <div style="font-size:14px;font-weight:800;color:#34d399;margin-bottom:6px;">
-                    ✋ Raise a hand to play another circuit hands-free
+                    ${t('handsFreePlayAgain')}
                   </div>
                   <div style="height:7px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
                     <div data-circuit-hand-bar style="height:100%;width:0%;background:#34d399;transition:width 60ms linear;"></div>
@@ -3478,7 +3556,7 @@ export class MotionPartyApp {
           'margin:10px auto 4px;max-width:460px;padding:8px 14px;border-radius:12px;background:rgba(34,229,255,0.1);border:1.5px solid rgba(34,229,255,0.5);text-align:center;'
         handPill.innerHTML = `
           <div style="font-size:13px;font-weight:800;color:var(--p1);margin-bottom:5px;">
-            ✋ Hands-free: raise a hand to continue now
+            ${t('handsFreeContinue')}
           </div>
           <div style="height:6px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
             <div data-circuit-hand-bar style="height:100%;width:0%;background:var(--p1);transition:width 60ms linear;"></div>
@@ -3488,18 +3566,18 @@ export class MotionPartyApp {
       }
 
       // Announce winner & next game via voice
-      const gTitle = GAMES[this.selectedGame].title
+      const gTitle = getGameMeta(this.selectedGame).title
       const winVoice = pureSolo
-        ? `${gTitle} complete!`
+        ? `${gTitle}!`
         : res.winner === 'P1'
-          ? `${this.isSolo ? 'Player 1' : this.playerNameForLane('P1')} wins ${gTitle}!`
+          ? `${this.isSolo ? 'Player 1' : this.playerNameForLane('P1')} — ${gTitle}!`
           : res.winner === 'P2'
-            ? `${this.isSolo ? 'Computer' : this.playerNameForLane('P2')} wins ${gTitle}!`
-            : `${gTitle} ends in a draw!`
+            ? `${this.isSolo ? 'CPU' : this.playerNameForLane('P2')} — ${gTitle}!`
+            : `${gTitle}!`
       this.audio.speak(
         circuitDone
-          ? `${winVoice} Showing Circuit Champions in 5 seconds, or raise a hand now!`
-          : `${winVoice} Next up: ${nextGameTitle} in 5 seconds, or raise a hand now!`,
+          ? t('voiceCircuitChampsSoon', { win: winVoice })
+          : t('voiceCircuitNext', { win: winVoice, next: getGameMeta(this.circuit.games[Math.min(this.circuit.games.length - 1, this.circuit.index + 1)]).title }),
       )
 
       this.circuitAutoNextTimer = window.setInterval(() => {
@@ -3580,7 +3658,7 @@ export class MotionPartyApp {
             !this.isOnline
               ? `<div style="margin:14px auto 4px;max-width:460px;padding:10px 14px;border-radius:12px;background:rgba(52,211,153,0.12);border:1.5px solid rgba(52,211,153,0.55);text-align:center;">
                   <div style="font-size:14px;font-weight:800;color:#34d399;margin-bottom:6px;">
-                    ✋ Raise a hand to play another circuit hands-free
+                    ${t('handsFreePlayAgain')}
                   </div>
                   <div style="height:7px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
                     <div data-circuit-hand-bar style="height:100%;width:0%;background:#34d399;transition:width 60ms linear;"></div>
@@ -3613,7 +3691,13 @@ export class MotionPartyApp {
       this.circuitGestureHoldMs = 0
       this.circuitAdvanceFn = restartCircuitNow
       this.audio.speak(
-        `${title} Final score ${p1Title} ${this.circuit.standings.P1} to ${this.circuit.standings.P2} ${p2Title}. Raise your hand to play another circuit!`,
+        t('voiceCircuitDone', {
+          title,
+          p1: p1Title,
+          s1: this.circuit.standings.P1,
+          s2: this.circuit.standings.P2,
+          p2: p2Title,
+        }),
       )
     }
     wrap.querySelector('[data-act="home"]')?.addEventListener('click', () => this.go('home'))
@@ -3651,6 +3735,11 @@ export class MotionPartyApp {
       </div>
     `
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    wrap.querySelectorAll<HTMLElement>('[data-set-lang]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settingsStore.update({ language: b.dataset.setLang as Language })
+      }),
+    )
     wrap.querySelectorAll<HTMLElement>('[data-set-profile]').forEach((b) =>
       b.addEventListener('click', () => {
         void this.applyCameraProfile(b.dataset.setProfile as CameraProfile)
@@ -3666,39 +3755,50 @@ export class MotionPartyApp {
     wrap.innerHTML = `
       <div class="container" style="max-width:760px;padding-top:28px;">
         <div class="row-between" style="margin-bottom:16px;">
-          <h1 class="display-title" style="margin:0;">Settings</h1>
-          <button class="btn btn-primary" data-autofocus data-act="back">Done</button>
+          <h1 class="display-title" style="margin:0;">${t('settings')}</h1>
+          <button class="btn btn-primary" data-autofocus data-act="back">${t('done')}</button>
         </div>
         <div class="panel">
           <div style="margin-bottom:14px;">
             <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">
-              Camera Profile
+              ${t('languageLabel')}
+            </div>
+            <div class="seg-group" style="display:flex;gap:6px;">
+              <button class="seg-btn" data-set-lang="en" aria-pressed="${s.language === 'en'}">🇬🇧 English</button>
+              <button class="seg-btn" data-set-lang="pt" aria-pressed="${s.language === 'pt'}">🇵🇹 Português</button>
+            </div>
+          </div>
+          <div style="margin-bottom:14px;">
+            <div style="font-size:12px;font-weight:800;letter-spacing:0.06em;color:var(--muted);text-transform:uppercase;margin-bottom:8px;">
+              ${t('cameraProfileLabel')}
             </div>
             <div class="seg-group" style="display:flex;flex-wrap:wrap;gap:6px;">
               ${CAMERA_PROFILES.map(
                 (p) =>
-                  `<button class="seg-btn" data-set-profile="${p.id}" aria-pressed="${p.id === s.cameraProfile}">${p.label}</button>`,
+                  `<button class="seg-btn" data-set-profile="${p.id}" aria-pressed="${p.id === s.cameraProfile}">${
+                    p.id === 'small-room' ? t('profileSmallRoom') : p.id === 'full-room' ? t('profileFullRoom') : t('profileFastDevice')
+                  }</button>`,
               ).join('')}
             </div>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
-            <label class="toggle-label"><input type="checkbox" data-set="tallFrame" ${s.tallFrame ? 'checked' : ''} /> Tall View (4:3 · extra headroom)</label>
-            <label class="toggle-label"><input type="checkbox" data-set="lowImpact" ${s.lowImpact ? 'checked' : ''} /> Low Impact (no jumps/kicks)</label>
+            <label class="toggle-label"><input type="checkbox" data-set="tallFrame" ${s.tallFrame ? 'checked' : ''} /> ${t('tallView')}</label>
+            <label class="toggle-label"><input type="checkbox" data-set="lowImpact" ${s.lowImpact ? 'checked' : ''} /> ${t('lowImpact')}</label>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
-            <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> Reduced Motion</label>
-            <label class="toggle-label"><input type="checkbox" data-set="highContrast" ${s.highContrast ? 'checked' : ''} /> High Contrast</label>
+            <label class="toggle-label"><input type="checkbox" data-set="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /> ${t('reducedMotion')}</label>
+            <label class="toggle-label"><input type="checkbox" data-set="highContrast" ${s.highContrast ? 'checked' : ''} /> ${t('highContrast')}</label>
           </div>
           <div class="row-between" style="margin-bottom:12px;">
-            <label class="toggle-label"><input type="checkbox" data-set="muted" ${s.muted ? 'checked' : ''} /> Mute All Audio</label>
-            <label class="toggle-label"><input type="checkbox" data-set="practiceBeforeGame" ${s.practiceBeforeGame ? 'checked' : ''} /> Warm-Up Practice before each game</label>
+            <label class="toggle-label"><input type="checkbox" data-set="muted" ${s.muted ? 'checked' : ''} /> ${t('muteAll')}</label>
+            <label class="toggle-label"><input type="checkbox" data-set="practiceBeforeGame" ${s.practiceBeforeGame ? 'checked' : ''} /> ${t('warmUpPracticeShort')}</label>
           </div>
           <div style="margin-bottom:12px;">
-            <label style="display:block;margin-bottom:4px;">Music Volume: <span class="tabular">${Math.round(s.musicVolume * 100)}%</span></label>
+            <label style="display:block;margin-bottom:4px;">${t('musicVolume')}: <span class="tabular">${Math.round(s.musicVolume * 100)}%</span></label>
             <input type="range" min="0" max="1" step="0.05" value="${s.musicVolume}" data-range="musicVolume" style="width:100%;" />
           </div>
           <div style="margin-bottom:12px;">
-            <label style="display:block;margin-bottom:4px;">Effects Volume: <span class="tabular">${Math.round(s.sfxVolume * 100)}%</span></label>
+            <label style="display:block;margin-bottom:4px;">${t('effectsVolume')}: <span class="tabular">${Math.round(s.sfxVolume * 100)}%</span></label>
             <input type="range" min="0" max="1" step="0.05" value="${s.sfxVolume}" data-range="sfxVolume" style="width:100%;" />
           </div>
           <div style="margin-bottom:12px;">
@@ -3727,6 +3827,11 @@ export class MotionPartyApp {
       </div>
     `
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
+    wrap.querySelectorAll<HTMLElement>('[data-set-lang]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settingsStore.update({ language: b.dataset.setLang as Language })
+      }),
+    )
     wrap.querySelectorAll<HTMLElement>('[data-set-profile]').forEach((b) =>
       b.addEventListener('click', () => {
         void this.applyCameraProfile(b.dataset.setProfile as CameraProfile)
@@ -4192,8 +4297,12 @@ export class MotionPartyApp {
             this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, msg.result)
             if (msg.standings) this.circuit = { ...this.circuit, standings: { ...msg.standings } }
           }
-          this.audio.stopMusic()
-          this.go('result')
+          if (this.screen === 'play') {
+            this.startArenaCelebration(msg.result, clock.now())
+          } else {
+            this.audio.stopMusic()
+            this.go('result')
+          }
         }
         break
       case 'circuit-done':

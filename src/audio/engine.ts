@@ -50,6 +50,11 @@ export class AudioEngine {
   // SpeechSynthesis Chrome macOS reliability guard
   private speakTimer: number | null = null
   private lastUtterance: SpeechSynthesisUtterance | null = null
+  private lang: 'en' | 'pt' = 'en'
+
+  setLanguage(lang: 'en' | 'pt') {
+    this.lang = lang
+  }
 
   ensure(): boolean {
     if (this.ctx) {
@@ -191,16 +196,22 @@ export class AudioEngine {
         try {
           if (synth.paused) synth.resume()
           const utt = new SpeechSynthesisUtterance(text)
-          // Explicitly pick a local on-device English voice so Chrome never picks a cloud voice blocked by offline CSP
+          // Explicitly pick a local on-device voice matching the active language so Chrome never picks a cloud voice blocked by offline CSP
           const voices = synth.getVoices()
-          const localVoice =
-            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us') && v.default) ??
-            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us')) ??
-            voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en')) ??
-            voices.find((v) => v.localService && v.default)
+          const wantPt = this.lang === 'pt'
+          const localVoice = wantPt
+            ? (voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('pt-pt')) ??
+              voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('pt-br')) ??
+              voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('pt')))
+            : (voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us') && v.default) ??
+              voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en-us')) ??
+              voices.find((v) => v.localService && v.lang.toLowerCase().startsWith('en')) ??
+              voices.find((v) => v.localService && v.default))
           if (localVoice) {
             utt.voice = localVoice
             utt.lang = localVoice.lang
+          } else if (wantPt) {
+            utt.lang = 'pt-PT'
           }
           utt.rate = 1.06
           utt.volume = Math.max(0.15, Math.min(1, this.sfxVol))

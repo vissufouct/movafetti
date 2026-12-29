@@ -12,10 +12,12 @@ export const LAVA_TUNING = {
   warnMs: { easy: 1200, standard: 850, expert: 600 } as Record<Difficulty, number>,
   eruptMs: 1800,
   feedbackMs: 1100,
-  /** Lava circle horizontal radius in units of calibrated standing height H. */
-  radiusH: 0.2,
+  /** Three equal floor zones (Left, Center, Right) in local u units of calibrated height H. */
+  floorZones: [-0.28, 0, 0.28] as readonly [number, number, number],
+  /** Lava circle horizontal radius sized to 1/3 of the player's floor. */
+  radiusH: 0.15,
   /** Margin outside circle to count as safely escaped. */
-  escapeMarginH: 0.04,
+  escapeMarginH: 0.03,
   /** In standard mode, jumping high enough while moving clear also counts. */
   jumpClearV: 0.1,
 }
@@ -40,7 +42,9 @@ export type LavaLaneState = {
   score: number
   escapes: number
   bestReactionMs: number | null
-  /** Circle centre in local u units (anchored where the player stood when round began). */
+  /** Active random floor zone index (0 = Left, 1 = Center, 2 = Right). */
+  circleZone: 0 | 1 | 2
+  /** Circle centre in local u units corresponding to `circleZone`. */
   circleU: number
   escapedAtMs: number | null
   scorched: boolean
@@ -63,6 +67,7 @@ const freshLane = (): LavaLaneState => ({
   score: 0,
   escapes: 0,
   bestReactionMs: null,
+  circleZone: 1,
   circleU: 0,
   escapedAtMs: null,
   scorched: false,
@@ -162,15 +167,14 @@ export const lavaCircleGame: Game<LavaState, GameInput, LavaConfig, LavaEvent> =
 
     if (prev.phase === 'wait') {
       if (timeMs - prev.phaseStartMs >= LAVA_TUNING.readyPauseMs) {
-        // Spawn lava circle centred directly under each player's current stance
+        // Spawn lava circle randomly in one of the 3 floor zones (Left / Center / Right)
         for (const lane of LANES) {
-          const pf = latestFrame?.players[lane] ?? null
-          const cal = prev.config.calibrations[lane]
-          let u = 0
-          if (pf && pf.valid && pf.j.lHip.ok && pf.j.rHip.ok) {
-            u = Math.max(-0.22, Math.min(0.22, toLocal(cal, mid(pf.j.lHip, pf.j.rHip)).u))
+          let zone = rng.int(3) as 0 | 1 | 2
+          if (prev.round > 0 && zone === prev.lanes[lane].circleZone) {
+            zone = ((zone + 1 + rng.int(2)) % 3) as 0 | 1 | 2
           }
-          lanes[lane].circleU = u
+          lanes[lane].circleZone = zone
+          lanes[lane].circleU = LAVA_TUNING.floorZones[zone]
           lanes[lane].escapedAtMs = null
           lanes[lane].scorched = false
         }
