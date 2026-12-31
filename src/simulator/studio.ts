@@ -170,7 +170,7 @@ export class SimulatorStudio {
       }
       .sim-btn:hover { background: #334155; }
       .sim-btn.primary { background: #22e5ff; color: #031522; border-color: transparent; }
-      .sim-btn.accent { background: #ff8a1f; color: #031522; border-color: transparent; }
+      .sim-btn.accent { background: #84ff00; color: #031522; border-color: transparent; }
       .sim-btn.active { background: #0ea5e9; color: #031522; border-color: transparent; }
       .sim-select {
         min-height: 32px;
@@ -282,7 +282,6 @@ export class SimulatorStudio {
           if (this.humanMotion && now < this.botNextThinkMs[lane]) return
           const isPoseHoldGame =
             snap.selectedGame === 'pose-wall' ||
-            snap.selectedGame === 'pose-copycat' ||
             snap.selectedGame === 'pose-memory'
           if (this.humanMotion) {
             // Typical human visual reaction time (~110–260 ms) + occasional brief hesitation.
@@ -469,7 +468,7 @@ export class SimulatorStudio {
           </label>
           ${
             this.playerCount === 2
-              ? `<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#ff8a1f;font-weight:700;">
+              ? `<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:#84ff00;font-weight:700;">
                   <input type="checkbox" data-sim-auto="P2" ${this.autoBot.P2 ? 'checked' : ''} /> Auto-Sim P2
                 </label>`
               : ''
@@ -492,7 +491,7 @@ export class SimulatorStudio {
       ${
         this.playerCount === 2
           ? `<div class="sim-sec">
-              <div style="color:#ff8a1f;font-weight:800;font-size:11px;">P2 MANUAL ACTIONS (uncheck Auto-Sim P2)</div>
+              <div style="color:#84ff00;font-weight:800;font-size:11px;">P2 MANUAL ACTIONS (uncheck Auto-Sim P2)</div>
               <div class="sim-row">
                 ${QUICK_ACTIONS.map((a) => `<button class="sim-btn" data-act-p2="${a.id}">${a.label}</button>`).join('')}
               </div>

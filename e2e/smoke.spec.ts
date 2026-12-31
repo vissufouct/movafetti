@@ -47,8 +47,8 @@ test('A01 & A14: browse without camera, deny permission then retry, zero externa
   })
 
   await page.goto('/')
-  // All 12 games visible without camera permission
-  await expect(page.locator('.game-card')).toHaveCount(12)
+  // All 13 games visible without camera permission
+  await expect(page.locator('.game-card')).toHaveCount(13)
   await expect(page.getByText('100% On-Device Privacy')).toBeVisible()
 
   // Rules stay available without camera
@@ -87,11 +87,11 @@ test('A03 & A05: synthetic test mode badge, rotate-pause, pause/restart/exit hyg
   await page.goto('/?testmode=1')
   await expect(page.getByTestId('test-mode-badge')).toBeVisible()
 
-  // Pick Laser Dodge -> Continue -> How-to-Play intro (before calibration!) -> Auto-calibrate -> Skip Practice -> Start Match
+  // Pick Laser Dodge -> Start Game -> How-to-Play intro (with silent auto-calibration) -> Skip Practice -> Start Match
   await page.locator('[data-game="laser-dodge"]').click()
-  await page.getByRole('button', { name: /Continue/ }).click()
-  await expect(page.getByRole('button', { name: /Continue to Calibration|Skip to Arena/ })).toBeVisible()
-  await page.getByRole('button', { name: /Continue to Calibration|Skip to Arena/ }).click()
+  await page.getByRole('button', { name: /Start Game/ }).click()
+  await expect(page.getByRole('button', { name: /Start Game/ })).toBeVisible()
+  await page.getByRole('button', { name: /Start Game/ }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
   // Calibration now goes straight into arena (HAND UP TO START) without blocking on Practice!
   await page.waitForTimeout(1000)
@@ -130,7 +130,7 @@ test('A03 & A05: synthetic test mode badge, rotate-pause, pause/restart/exit hyg
   )
   await page.keyboard.press('Escape')
   await expect(page.getByRole('dialog')).toBeVisible()
-  await page.getByRole('button', { name: 'Restart' }).click()
+  await page.getByRole('button', { name: 'Restart', exact: true }).click()
   await page.getByRole('button', { name: 'Yes, Restart' }).click()
   await page.waitForFunction(
     () => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.getState().enginePhase === 'playing',
@@ -159,21 +159,21 @@ test('A12 & A13: complete full 6-game Party Circuit without reload under Mute + 
   await page.locator('[data-set="muted"]').check()
   await page.getByRole('button', { name: 'Done' }).click()
 
-  // Start Party Circuit -> all 12 games checked by default; uncheck 6 to run a 6-game circuit
+  // Start Party Circuit -> all 13 games checked by default; uncheck 7 to run a 6-game circuit
   await page.getByRole('button', { name: 'Party Circuit' }).click()
-  await expect(page.locator('[data-cgame]')).toHaveCount(12)
-  for (const id of ['lava-circle', 'punch-lines', 'bug-smash', 'sky-juggle', 'pose-memory', 'jump-tug']) {
+  await expect(page.locator('[data-cgame]')).toHaveCount(13)
+  for (const id of ['lava-circle', 'punch-lines', 'bug-smash', 'sky-juggle', 'pose-memory', 'jump-tug', 'fruit-slice']) {
     await page.locator(`[data-cgame="${id}"]`).uncheck()
   }
-  await page.getByRole('button', { name: /Continue/ }).click()
-  await page.getByRole('button', { name: /Continue to Calibration|Skip to Arena/ }).click()
+  await page.getByRole('button', { name: /Start Circuit/ }).click()
+  await page.getByRole('button', { name: /Start Game/ }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
 
   // Play all 6 games in circuit order without reload (hands-free: How-to-Play -> Warm-Up Practice -> Play!)
   for (let i = 0; i < 6; i++) {
     await page.waitForTimeout(900)
     if (i > 0) {
-      await page.getByRole('button', { name: /Start Countdown Now/ }).click()
+      await page.getByRole('button', { name: /Start Game/ }).click()
       await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
     } else {
       await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()
@@ -200,17 +200,17 @@ test('A12 & A13: complete full 6-game Party Circuit without reload under Mute + 
 
   // End Session cleans up cleanly
   await page.getByRole('button', { name: 'End Session' }).click()
-  await expect(page.locator('.game-card')).toHaveCount(12)
+  await expect(page.locator('.game-card')).toHaveCount(13)
 })
 
 test('1-Player Solo mode + Avatar Brawl + animated intro before calibration + HAND UP TO START', async ({ page }) => {
   await page.goto('/?testmode=1')
   await page.getByRole('button', { name: '1 Player', exact: true }).click()
   await page.locator('[data-game="avatar-brawl"]').click()
-  await page.getByRole('button', { name: /Continue/ }).click()
-  // Intro plays BEFORE calibration
-  await expect(page.getByRole('button', { name: 'Continue to Calibration' })).toBeVisible()
-  await page.getByRole('button', { name: 'Continue to Calibration' }).click()
+  await page.getByRole('button', { name: /Start Game/ }).click()
+  // Intro plays with silent auto-calibration & HAND UP TO START
+  await expect(page.getByRole('button', { name: /Start Game/ })).toBeVisible()
+  await page.getByRole('button', { name: /Start Game/ }).click()
   await page.evaluate(() => (window as unknown as { __motionPartyTest: TestHook }).__motionPartyTest.autoCalibrate())
   await page.waitForTimeout(900)
   await page.getByRole('button', { name: /Start Match|Skip Practice/ }).click()

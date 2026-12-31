@@ -1,6 +1,6 @@
 import type { Calibration } from '../core/calibration'
 import { fromLocal } from '../core/calibration'
-import { BONES, buildSkeleton, dimsOf, SEGMENT_JOINTS, standardDimsForHeight } from '../core/body'
+import { BONES, buildSkeleton, dimsOf, NEUTRAL, SEGMENT_JOINTS, standardDimsForHeight } from '../core/body'
 import { containRect, toScreen, type ContentRect } from '../core/transform'
 import type { FrameInput, GameId, JointName, Lane } from '../core/types'
 import { LANES } from '../core/types'
@@ -14,8 +14,6 @@ import type { PoseWallState } from '../games/pose-wall'
 import { POSE_WALL_TUNING, targetForLane } from '../games/pose-wall'
 import type { RhythmState } from '../games/rhythm-strike'
 import { cueTargetPx, RHYTHM_TUNING } from '../games/rhythm-strike'
-import type { CopycatState } from '../games/pose-copycat'
-import { COPYCAT_TUNING } from '../games/pose-copycat'
 import type { VolleyState } from '../games/puppet-volley'
 import { courtToDisplay, forecastBall, VOLLEY_TUNING } from '../games/puppet-volley'
 import type { BrawlState, FighterState } from '../games/avatar-brawl'
@@ -32,9 +30,13 @@ import type { MemoryState } from '../games/pose-memory'
 import { MEMORY_TUNING } from '../games/pose-memory'
 import type { TugState } from '../games/jump-tug'
 import { TUG_TUNING } from '../games/jump-tug'
+import type { DepthRushLaneState, DepthRushState, RushEntity } from '../games/depth-rush'
+import { DEPTH_RUSH_TUNING } from '../games/depth-rush'
+import type { BladePoint, FruitState } from '../games/fruit-slice'
+import { FRUIT_SPECS, FRUIT_TUNING } from '../games/fruit-slice'
 
 const P1_COLOR = '#22e5ff'
-const P2_COLOR = '#ff8a1f'
+const P2_COLOR = '#84ff00'
 const RED = '#ff3355'
 const GOLD = '#ffd84d'
 const LIME = '#a3e635'
@@ -166,7 +168,7 @@ export function drawStageBackground(rc: RenderContext): ContentRect {
     rGrad.addColorStop(1, '#1e1033')
     ctx.fillStyle = rGrad
     ctx.fillRect(remoteX, rect.y, halfW, rect.h)
-    const remoteColor = online.localLane === 'P1' ? 'rgba(255,138,31,0.14)' : 'rgba(34,229,255,0.14)'
+    const remoteColor = online.localLane === 'P1' ? 'rgba(132,255,0,0.14)' : 'rgba(34,229,255,0.14)'
     ctx.strokeStyle = remoteColor
     ctx.lineWidth = 1
     const step = Math.max(24, 48 * rect.scale)
@@ -363,14 +365,41 @@ export function drawRemoteNeonAvatar(
 export function drawCentreDivider(ctx: CanvasRenderingContext2D, rect: ContentRect) {
   if (activeSoloHud?.pureSolo) return
   const cx = rect.x + rect.w / 2
+  const topY = rect.y + rect.h * 0.12
+  const botY = rect.y + rect.h * 0.96
+  const wallW = Math.max(10, Math.round(rect.w * 0.01))
   ctx.save()
-  ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)'
-  ctx.lineWidth = 3
-  ctx.shadowColor = '#ffffff'
-  ctx.shadowBlur = 10
+  // Solid dark metallic wall body so the P1/P2 boundary is unmistakably evident
+  ctx.fillStyle = 'rgba(8, 13, 24, 0.92)'
+  ctx.fillRect(cx - wallW / 2, topY, wallW, botY - topY)
+
+  // Left cyan edge glow (P1 side)
+  ctx.strokeStyle = P1_COLOR
+  ctx.shadowColor = P1_COLOR
+  ctx.shadowBlur = 12
+  ctx.lineWidth = 2.5
   ctx.beginPath()
-  ctx.moveTo(cx, rect.y + rect.h * 0.12)
-  ctx.lineTo(cx, rect.y + rect.h * 0.95)
+  ctx.moveTo(cx - wallW / 2, topY)
+  ctx.lineTo(cx - wallW / 2, botY)
+  ctx.stroke()
+
+  // Right neon lime edge glow (P2 side)
+  ctx.strokeStyle = P2_COLOR
+  ctx.shadowColor = P2_COLOR
+  ctx.shadowBlur = 12
+  ctx.beginPath()
+  ctx.moveTo(cx + wallW / 2, topY)
+  ctx.lineTo(cx + wallW / 2, botY)
+  ctx.stroke()
+
+  // Bright solid white energy core down the center
+  ctx.strokeStyle = 'rgba(248, 250, 252, 0.92)'
+  ctx.shadowColor = '#ffffff'
+  ctx.shadowBlur = 8
+  ctx.lineWidth = 2.5
+  ctx.beginPath()
+  ctx.moveTo(cx, topY)
+  ctx.lineTo(cx, botY)
   ctx.stroke()
   ctx.restore()
 }
@@ -791,26 +820,7 @@ export function drawCalibrationOverlay(
     return
   }
 
-  // Small Example Posture Avatar Card in the opposite half (or top-right in solo)
-  const cardW = Math.min(220, rect.w * 0.24)
-  const cardH = Math.min(260, rect.h * 0.44)
-  const cardX = info.solo
-    ? rect.x + rect.w - cardW - 22
-    : info.activeLane === 'P1'
-      ? rect.x + rect.w * 0.75 - cardW / 2
-      : rect.x + rect.w * 0.25 - cardW / 2
-  const cardY = rect.y + rect.h * 0.22
-
-  ctx.save()
-  ctx.fillStyle = 'rgba(8, 13, 24, 0.9)'
-  ctx.strokeStyle = color
-  ctx.lineWidth = 3
-  ctx.beginPath()
-  ctx.roundRect(cardX, cardY, cardW, cardH, 16)
-  ctx.fill()
-  ctx.stroke()
-
-  // Title inside example card
+  // Pose-Wall-style full-body target silhouette right in the active player's lane!
   const stepTitle =
     info.phase === 'relaxed'
       ? t('calStep1')
@@ -819,73 +829,85 @@ export function drawCalibrationOverlay(
           ? t('calStep2Bent')
           : t('calStep2Wide')
         : t('calStep3')
-  ctx.fillStyle = GOLD
-  ctx.font = '900 14px system-ui, sans-serif'
-  ctx.textAlign = 'center'
-  ctx.fillText(t('examplePose'), cardX + cardW / 2, cardY + 22)
-  ctx.fillStyle = '#ffffff'
-  ctx.font = 'italic 900 16px "Arial Black", sans-serif'
-  ctx.fillText(stepTitle, cardX + cardW / 2, cardY + 44)
 
-  // Draw the example stick-figure avatar in the exact target posture
-  const ax = cardX + cardW / 2
-  const aFloor = cardY + cardH - 42
-  const ah = cardH * 0.56
-  const hipY = aFloor - ah * 0.46
-  const shY = hipY - ah * 0.3
-  const headY = shY - ah * 0.14
+  const calDesc =
+    info.phase === 'relaxed'
+      ? NEUTRAL
+      : info.phase === 'wide'
+        ? info.reduced
+          ? { ...NEUTRAL, lUpperArm: 180, lForearm: 95, rUpperArm: 0, rForearm: 85 }
+          : { ...NEUTRAL, lUpperArm: 180, lForearm: 180, rUpperArm: 0, rForearm: 0 }
+        : { ...NEUTRAL, lUpperArm: 122, lForearm: 112, rUpperArm: 58, rForearm: 68 }
 
-  ctx.strokeStyle = color
-  ctx.lineWidth = 5
+  const fw = rect.w / rect.scale
+  const fh = rect.h / rect.scale
+  const targetFrameX =
+    lockedFrac !== undefined
+      ? fw * lockedFrac
+      : fw * (info.solo ? 0.5 : info.activeLane === 'P1' ? 0.25 : 0.75)
+  const targetH = fh * 0.56
+  const targetHip = { x: targetFrameX, y: fh * 0.56 }
+  const targetSkel = buildSkeleton(calDesc, standardDimsForHeight(targetH), targetHip)
+  const matched = info.progress >= 0.08
+  const silColor = matched ? '#34d399' : color
+
+  ctx.save()
+  // Outer thick translucent Pose-Wall silhouette glow
+  ctx.strokeStyle = silColor
+  ctx.lineWidth = Math.max(20, 38 * rect.scale)
   ctx.lineCap = 'round'
-  ctx.beginPath()
-  ctx.arc(ax, headY, ah * 0.09, 0, Math.PI * 2)
-  ctx.stroke()
-  ctx.beginPath()
-  ctx.moveTo(ax, shY)
-  ctx.lineTo(ax, hipY)
-  // Legs
-  ctx.moveTo(ax, hipY)
-  ctx.lineTo(ax - ah * 0.14, aFloor)
-  ctx.moveTo(ax, hipY)
-  ctx.lineTo(ax + ah * 0.14, aFloor)
-  // Arms by phase
-  if (info.phase === 'relaxed') {
-    ctx.moveTo(ax, shY + 4)
-    ctx.lineTo(ax - ah * 0.16, hipY + 12)
-    ctx.moveTo(ax, shY + 4)
-    ctx.lineTo(ax + ah * 0.16, hipY + 12)
-  } else if (info.phase === 'wide') {
-    if (info.reduced) {
-      ctx.moveTo(ax, shY + 4)
-      ctx.lineTo(ax - ah * 0.24, shY + 4)
-      ctx.lineTo(ax - ah * 0.24, shY - ah * 0.18)
-      ctx.moveTo(ax, shY + 4)
-      ctx.lineTo(ax + ah * 0.24, shY + 4)
-      ctx.lineTo(ax + ah * 0.24, shY - ah * 0.18)
-    } else {
-      ctx.moveTo(ax, shY + 4)
-      ctx.lineTo(ax - ah * 0.44, shY + 4)
-      ctx.moveTo(ax, shY + 4)
-      ctx.lineTo(ax + ah * 0.44, shY + 4)
-    }
-  } else {
-    ctx.moveTo(ax, shY + 4)
-    ctx.lineTo(ax - ah * 0.14, headY - ah * 0.26)
-    ctx.moveTo(ax, shY + 4)
-    ctx.lineTo(ax + ah * 0.14, headY - ah * 0.26)
+  ctx.lineJoin = 'round'
+  ctx.globalAlpha = matched ? 0.36 : 0.24
+  for (const [a, b] of BONES) {
+    const pa = toScreen(rect, targetSkel[a])
+    const pb = toScreen(rect, targetSkel[b])
+    ctx.beginPath()
+    ctx.moveTo(pa.x, pa.y)
+    ctx.lineTo(pb.x, pb.y)
+    ctx.stroke()
   }
+  // Crisp inner neon skeleton outline
+  ctx.globalAlpha = 0.96
+  ctx.shadowColor = silColor
+  ctx.shadowBlur = 14
+  ctx.lineWidth = Math.max(4, 6 * rect.scale)
+  for (const [a, b] of BONES) {
+    const pa = toScreen(rect, targetSkel[a])
+    const pb = toScreen(rect, targetSkel[b])
+    ctx.beginPath()
+    ctx.moveTo(pa.x, pa.y)
+    ctx.lineTo(pb.x, pb.y)
+    ctx.stroke()
+  }
+  const noseS = toScreen(rect, targetSkel.nose)
+  ctx.beginPath()
+  ctx.arc(noseS.x, noseS.y, Math.max(14, 24 * rect.scale), 0, Math.PI * 2)
   ctx.stroke()
+  ctx.restore()
 
-  // Progress bar at bottom of example card
-  const pbW = cardW - 28
-  ctx.fillStyle = '#1e293b'
+  // Distance-readable Pose-Wall-style prompt pill + hold progress bar
+  drawCuePill(
+    ctx,
+    rect,
+    cx,
+    rect.y + rect.h * 0.22,
+    matched ? `${stepTitle} · ${Math.round(info.progress * 100)}%` : stepTitle,
+    matched ? '#34d399' : GOLD,
+  )
+
+  const pbW = Math.min(280, rect.w * (info.solo ? 0.42 : 0.36))
+  const pbY = rect.y + rect.h * 0.91
+  ctx.save()
+  ctx.fillStyle = 'rgba(8, 13, 24, 0.86)'
+  ctx.strokeStyle = silColor
+  ctx.lineWidth = 2
   ctx.beginPath()
-  ctx.roundRect(cardX + 14, cardY + cardH - 22, pbW, 10, 5)
+  ctx.roundRect(cx - pbW / 2, pbY, pbW, 14, 7)
   ctx.fill()
-  ctx.fillStyle = info.progress > 0 ? '#34d399' : color
+  ctx.stroke()
+  ctx.fillStyle = silColor
   ctx.beginPath()
-  ctx.roundRect(cardX + 14, cardY + cardH - 22, pbW * Math.min(1, info.progress), 10, 5)
+  ctx.roundRect(cx - pbW / 2 + 2, pbY + 2, Math.max(0, (pbW - 4) * Math.min(1, info.progress)), 10, 5)
   ctx.fill()
   ctx.restore()
 
@@ -1040,8 +1062,11 @@ function activeJointsForGame(gameId: GameId, lowImpact: boolean): readonly Joint
       return ['nose', 'lWrist', 'rWrist', 'lHip', 'rHip', 'lAnkle', 'rAnkle']
     case 'punch-lines':
       return ['nose', 'lShoulder', 'rShoulder', 'lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'cyber-hoverboard':
+      return lowImpact ? ['nose', 'lWrist', 'rWrist', 'lHip', 'rHip'] : ['nose', 'lHip', 'rHip', 'lAnkle', 'rAnkle']
+    case 'fruit-slice':
+      return ['lWrist', 'rWrist']
     case 'pose-wall':
-    case 'pose-copycat':
     case 'pose-memory':
       return lowImpact
         ? ['lElbow', 'rElbow', 'lWrist', 'rWrist']
@@ -1100,6 +1125,75 @@ function drawTrackedJointCircles(
   }
 }
 
+/**
+ * Subtle perspective floor rectangles projected onto the ground under each player's lane
+ * so players naturally keep their safe playable space in mind during frantic AR gameplay.
+ * Turns amber if a player drifts too close to the center wall or outer camera edge.
+ */
+function drawProjectedPlayZones(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  frame: FrameInput | null,
+  cals: Record<Lane, Calibration>,
+  solo: boolean,
+  gameId: GameId,
+) {
+  if (gameId === 'cyber-hoverboard' || gameId === 'avatar-brawl') return
+  for (const lane of activeLanes()) {
+    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
+    const cal = cals[lane]
+    const lx0 = solo ? rect.x + rect.w * 0.12 : lane === 'P1' ? rect.x + rect.w * 0.035 : rect.x + rect.w * 0.525
+    const lx1 = solo ? rect.x + rect.w * 0.88 : lane === 'P1' ? rect.x + rect.w * 0.475 : rect.x + rect.w * 0.965
+    const midX = (lx0 + lx1) / 2
+    const nearHalf = (lx1 - lx0) * 0.46
+    const farHalf = nearHalf * 0.78
+    const floorS = toScreen(rect, { x: cal.neutralHipX, y: Math.min(cal.frameH * 0.95, cal.F) })
+    const nearY = Math.min(rect.y + rect.h - 10, floorS.y + rect.h * 0.035)
+    const farY = nearY - Math.max(46, rect.h * 0.105)
+
+    // Warn gently in amber if player drifts outside their projected play-zone bounds
+    let outOfZone = false
+    const pf = frame?.players[lane]
+    if (pf && pf.valid && pf.j.lHip.ok && pf.j.rHip.ok) {
+      const hs = toScreen(rect, { x: (pf.j.lHip.x + pf.j.rHip.x) / 2, y: (pf.j.lHip.y + pf.j.rHip.y) / 2 })
+      if (hs.x < midX - nearHalf * 0.92 || hs.x > midX + nearHalf * 0.92) outOfZone = true
+    }
+    const accent = outOfZone ? GOLD : color
+
+    ctx.save()
+    ctx.fillStyle = outOfZone ? 'rgba(255, 216, 77, 0.14)' : `${color}12`
+    ctx.strokeStyle = accent
+    ctx.globalAlpha = outOfZone ? 0.82 : 0.48
+    ctx.lineWidth = outOfZone ? 3 : 2
+    ctx.setLineDash([10, 7])
+    ctx.beginPath()
+    ctx.moveTo(midX - farHalf, farY)
+    ctx.lineTo(midX + farHalf, farY)
+    ctx.lineTo(midX + nearHalf, nearY)
+    ctx.lineTo(midX - nearHalf, nearY)
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    // Crisp solid front corner brackets for depth grounding
+    const bLen = Math.max(14, nearHalf * 0.16)
+    ctx.globalAlpha = outOfZone ? 0.95 : 0.72
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    // Front-left corner
+    ctx.moveTo(midX - nearHalf + bLen, nearY)
+    ctx.lineTo(midX - nearHalf, nearY)
+    ctx.lineTo(midX - nearHalf + bLen * 0.25, nearY - bLen * 0.65)
+    // Front-right corner
+    ctx.moveTo(midX + nearHalf - bLen, nearY)
+    ctx.lineTo(midX + nearHalf, nearY)
+    ctx.lineTo(midX + nearHalf - bLen * 0.25, nearY - bLen * 0.65)
+    ctx.stroke()
+    ctx.restore()
+  }
+}
+
 export function drawGameOverlay(
   rc: RenderContext,
   rect: ContentRect,
@@ -1110,6 +1204,9 @@ export function drawGameOverlay(
   const { ctx, frame, isTestMode } = rc
   activeSoloHud = rc.soloHud
   try {
+  // Subtle projected floor play-zone rectangles so players stay inside their safe area
+  drawProjectedPlayZones(ctx, rect, frame, calibrations, Boolean(rc.soloHud?.pureSolo), gameId)
+
   // In test mode always draw live skeletons so the tester sees exact joint positions;
   // in live camera mode the real person is visible so we only draw game-specific overlays.
   if (isTestMode) {
@@ -1137,9 +1234,6 @@ export function drawGameOverlay(
     case 'rhythm-strike':
       drawRhythmStrike(ctx, rect, state as RhythmState, calibrations)
       break
-    case 'pose-copycat':
-      drawPoseCopycat(ctx, rect, state as CopycatState, frame, calibrations)
-      break
     case 'puppet-volley':
       drawPuppetVolley(ctx, rect, state as VolleyState, frame)
       break
@@ -1163,6 +1257,12 @@ export function drawGameOverlay(
       break
     case 'jump-tug':
       drawJumpTug(ctx, rect, state as TugState)
+      break
+    case 'cyber-hoverboard':
+      drawDepthRush(ctx, rect, state as DepthRushState)
+      break
+    case 'fruit-slice':
+      drawFruitSlice(ctx, rect, state as FruitState, calibrations)
       break
   }
 
@@ -1709,154 +1809,6 @@ function drawRhythmStrike(ctx: CanvasRenderingContext2D, rect: ContentRect, st: 
     ? `SHARED ${st.sharedStreak}× (BEST ${st.bestSharedStreak}/8)`
     : `${Math.max(st.lanes.P1.streak, st.lanes.P2.streak)}× COMBO`
   drawTopHud(ctx, rect, GAMES['rhythm-strike'].title, `${p1Pct}%`, `${p2Pct}%`, sub)
-}
-
-function drawPoseCopycat(
-  ctx: CanvasRenderingContext2D,
-  rect: ContentRect,
-  st: CopycatState,
-  frame: FrameInput | null,
-  cals: Record<Lane, Calibration>,
-) {
-  drawCentreDivider(ctx, rect)
-  const leaderColor = st.leader === 'P1' ? P1_COLOR : P2_COLOR
-
-  if (st.phase === 'leader-hold') {
-    drawLiveSkeleton(ctx, rect, frame, st.leader, leaderColor, 0.95)
-    const holdProg = st.holdStartMs !== null ? Math.min(1, (st.timeMs - st.holdStartMs) / COPYCAT_TUNING.leaderHoldMs) : 0
-    const lx = rect.x + rect.w * (st.leader === 'P1' ? 0.25 : 0.75)
-    ctx.save()
-    ctx.fillStyle = 'rgba(8,13,24,0.82)'
-    ctx.beginPath()
-    ctx.roundRect(lx - 110, rect.y + rect.h * 0.86, 220, 38, 10)
-    ctx.fill()
-    ctx.fillStyle = leaderColor
-    ctx.fillRect(lx - 104, rect.y + rect.h * 0.86 + 28, 208 * holdProg, 6)
-    ctx.fillStyle = '#ffffff'
-    ctx.font = '800 15px system-ui, sans-serif'
-    ctx.textAlign = 'center'
-    ctx.fillText(holdProg > 0 ? 'HOLD STILL TO LOCK' : 'STRIKE A POSE', lx, rect.y + rect.h * 0.86 + 18)
-    ctx.restore()
-  }
-
-  if ((st.phase === 'follower-copy' || st.phase === 'feedback') && st.lockedTarget) {
-    const fCal = cals[st.follower]
-    const hip = smoothSilhouetteHip(st.follower, frame, fCal)
-    const targetSkel = buildSkeleton(st.lockedTarget, dimsOf(fCal), hip)
-    ctx.save()
-    ctx.strokeStyle = leaderColor
-    ctx.setLineDash([10, 6])
-    ctx.lineWidth = Math.max(4, 6 * rect.scale)
-    ctx.lineCap = 'round'
-    for (const [a, b] of BONES) {
-      const pa = toScreen(rect, targetSkel[a])
-      const pb = toScreen(rect, targetSkel[b])
-      ctx.beginPath()
-      ctx.moveTo(pa.x, pa.y)
-      ctx.lineTo(pb.x, pb.y)
-      ctx.stroke()
-    }
-    ctx.setLineDash([])
-    ctx.restore()
-    drawLiveSkeleton(ctx, rect, frame, st.follower, st.follower === 'P1' ? P1_COLOR : P2_COLOR, 0.9)
-  }
-
-  const copyWin = COPYCAT_TUNING.copyWindowMs[st.config.difficulty]
-  const remS =
-    st.phase === 'leader-hold'
-      ? Math.max(1, Math.ceil((COPYCAT_TUNING.leaderTimeoutMs - (st.timeMs - st.phaseStartMs)) / 1000))
-      : st.phase === 'follower-copy'
-        ? Math.max(1, Math.ceil((copyWin - (st.timeMs - st.phaseStartMs)) / 1000))
-        : 0
-
-  // Clear upper-lane action banners telling each player when to LOCK vs when to COPY
-  const holdPct =
-    st.phase === 'leader-hold' && st.holdStartMs !== null
-      ? Math.min(100, Math.round(((st.timeMs - st.holdStartMs) / COPYCAT_TUNING.leaderHoldMs) * 100))
-      : 0
-
-  const drawLaneBanner = (lane: Lane, text: string, borderColor: string, textColor = '#ffffff') => {
-    const cx = rect.x + rect.w * (lane === 'P1' ? 0.25 : 0.75)
-    const by = rect.y + rect.h * 0.185
-    const bh = Math.max(38, rect.h * 0.062)
-    const bw = rect.w * 0.42
-    let fontSize = Math.round(bh * 0.42)
-    ctx.save()
-    ctx.font = `italic 900 ${fontSize}px "Arial Black", Impact, system-ui, sans-serif`
-    while (fontSize > 12 && ctx.measureText(text).width > bw - 28) {
-      fontSize -= 2
-      ctx.font = `italic 900 ${fontSize}px "Arial Black", Impact, system-ui, sans-serif`
-    }
-    ctx.fillStyle = 'rgba(8, 13, 24, 0.92)'
-    ctx.strokeStyle = borderColor
-    ctx.lineWidth = Math.max(2.5, bh * 0.06)
-    ctx.beginPath()
-    ctx.roundRect(cx - bw / 2, by - bh / 2, bw, bh, bh * 0.28)
-    ctx.fill()
-    ctx.stroke()
-    ctx.fillStyle = textColor
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.fillText(text, cx, by + 1)
-    ctx.restore()
-  }
-
-  if (st.phase === 'leader-hold') {
-    drawLaneBanner(
-      st.leader,
-      holdPct > 0 ? `🔒 HOLD STILL TO LOCK (${holdPct}%)` : '❄ STRIKE A POSE TO LOCK',
-      holdPct > 0 ? GOLD : leaderColor,
-      holdPct > 0 ? GOLD : '#ffffff',
-    )
-    drawLaneBanner(st.follower, '👀 WAIT — WATCH TO COPY NEXT', 'rgba(148,163,184,0.55)', '#cbd5e1')
-  } else if (st.phase === 'follower-copy') {
-    drawLaneBanner(st.leader, '🔒 POSE LOCKED! (RELAX)', 'rgba(148,163,184,0.55)', '#cbd5e1')
-    drawLaneBanner(
-      st.follower,
-      st.liveSim !== null ? `🎯 COPY THE POSE NOW! (${Math.round(st.liveSim)}%)` : '🎯 COPY THE POSE NOW!',
-      st.follower === 'P1' ? P1_COLOR : P2_COLOR,
-      GOLD,
-    )
-  } else {
-    drawLaneBanner(st.leader, 'GET READY TO COPY NEXT!', leaderColor, '#cbd5e1')
-    drawLaneBanner(st.follower, `SCORE +${st.lastTurnPoints} · SWAPPING!`, '#34d399', '#34d399')
-  }
-
-  if (st.phase === 'feedback' && st.lastCorrection) {
-    const fx = rect.x + rect.w * (st.follower === 'P1' ? 0.25 : 0.75)
-    ctx.save()
-    ctx.fillStyle = 'rgba(8,13,24,0.88)'
-    ctx.beginPath()
-    ctx.roundRect(fx - 140, rect.y + rect.h * 0.84, 280, 46, 12)
-    ctx.fill()
-    ctx.fillStyle = GOLD
-    ctx.font = '800 16px system-ui, sans-serif'
-    ctx.textAlign = 'center'
-    ctx.fillText(`+${st.lastTurnPoints} · ${st.lastCorrection}`, fx, rect.y + rect.h * 0.84 + 28)
-    ctx.restore()
-  }
-
-  const p1Label =
-    st.leader === 'P1'
-      ? `❄ FREEZE · ${st.scores.P1}`
-      : st.phase === 'follower-copy' && st.liveSim !== null
-        ? `MATCH ${Math.round(st.liveSim)}%`
-        : `WATCH · ${st.scores.P1}`
-  const p2Label =
-    st.leader === 'P2'
-      ? `❄ FREEZE · ${st.scores.P2}`
-      : st.phase === 'follower-copy' && st.liveSim !== null
-        ? `MATCH ${Math.round(st.liveSim)}%`
-        : `WATCH · ${st.scores.P2}`
-
-  drawTopHud(
-    ctx,
-    rect,
-    GAMES['pose-copycat'].title,
-    p1Label,
-    p2Label,
-    remS > 0 ? `${remS}s · TURN ${st.turn + 1}/6` : `TURN ${st.turn + 1}/6`,
-  )
 }
 
 function drawPuppetVolley(ctx: CanvasRenderingContext2D, rect: ContentRect, st: VolleyState, frame: FrameInput | null) {
@@ -2937,3 +2889,910 @@ export function drawArenaWinnerBanner(
 
   drawCuePill(ctx, rect, cx, rect.y + rect.h * 0.24, text, accent, 'rgba(8, 13, 24, 0.94)')
 }
+
+/**
+ * Pseudo-3D Cyber Hoverboard renderer:
+ * Synthwave sky highway + speed rings + golden jump ramps + neon hoverboard surfer.
+ */
+function drawDepthRush(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  st: DepthRushState,
+) {
+  const durMs = st.config.timeLimitMs ?? DEPTH_RUSH_TUNING.durationMs
+  const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
+  const mm = Math.floor(remS / 60)
+  const ss = String(remS % 60).padStart(2, '0')
+  const solo = Boolean(activeSoloHud?.pureSolo)
+
+  for (const lane of activeLanes()) {
+    const ls = st.lanes[lane]
+    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
+    const lx0 = solo ? rect.x : lane === 'P1' ? rect.x : rect.x + rect.w / 2
+    const lw = solo ? rect.w : rect.w / 2
+    const lx1 = lx0 + lw
+    const cx = lx0 + lw / 2
+    const horizonY = rect.y + rect.h * 0.27
+    const floorY = rect.y + rect.h * 0.94
+    const trackNearHalfW = lw * (solo ? 0.36 : 0.44)
+    const trackFarHalfW = lw * (solo ? 0.075 : 0.095)
+
+    // Pseudo-3D perspective helper: z = 1 (horizon) -> z = 0 (player feet)
+    const proj = (lanePos: number, z: number, elev = 0) => {
+      const zClamped = Math.max(-0.15, z)
+      const scale = 1 / (1 + Math.max(0, zClamped) * 3.8)
+      const y = horizonY + (floorY - horizonY) * scale - elev * (floorY - horizonY) * 0.34 * scale
+      const halfW = trackFarHalfW + (trackNearHalfW - trackFarHalfW) * scale
+      const x = cx + lanePos * (halfW * 0.66)
+      return { x, y, scale, halfW, laneW: (halfW * 2) / 3 }
+    }
+
+    const hitAge = st.timeMs - ls.lastHitMs
+    const shakeX = hitAge >= 0 && hitAge < 180 ? Math.sin(hitAge * 0.14) * (1 - hitAge / 180) * 10 * rect.scale : 0
+
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(lx0, rect.y, lw, rect.h)
+    ctx.clip()
+    if (shakeX !== 0) ctx.translate(shakeX, 0)
+
+    // 1. Synthwave sky highway backdrop + horizon sun
+    const bg = ctx.createLinearGradient(cx, rect.y, cx, rect.y + rect.h)
+    bg.addColorStop(0, 'rgba(16, 6, 36, 0.88)')
+    bg.addColorStop(0.28, 'rgba(46, 14, 72, 0.84)')
+    bg.addColorStop(0.38, 'rgba(18, 12, 42, 0.84)')
+    bg.addColorStop(1, 'rgba(8, 11, 26, 0.88)')
+    ctx.fillStyle = bg
+    ctx.fillRect(lx0, rect.y, lw, rect.h)
+    const sunR = Math.min(lw * 0.16, rect.h * 0.12)
+    const sunGrad = ctx.createLinearGradient(cx, horizonY - sunR, cx, horizonY)
+    sunGrad.addColorStop(0, '#ffd84d')
+    sunGrad.addColorStop(0.6, '#f472b6')
+    sunGrad.addColorStop(1, '#a855f7')
+    ctx.fillStyle = sunGrad
+    ctx.beginPath()
+    ctx.arc(cx, horizonY, sunR, Math.PI, 0)
+    ctx.fill()
+
+    // 2. 3-lane perspective highway trapezoid
+    const farL = cx - trackFarHalfW
+    const farR = cx + trackFarHalfW
+    const nearL = cx - trackNearHalfW
+    const nearR = cx + trackNearHalfW
+
+    ctx.fillStyle = 'rgba(20, 12, 48, 0.72)'
+    ctx.beginPath()
+    ctx.moveTo(farL, horizonY)
+    ctx.lineTo(farR, horizonY)
+    ctx.lineTo(nearR, floorY)
+    ctx.lineTo(nearL, floorY)
+    ctx.closePath()
+    ctx.fill()
+
+    // Highlight player's active lane carpet so lane switching feels crisp
+    const activeIdx = ls.laneIdx + 1 // 0, 1, 2
+    const laneFar0 = farL + ((farR - farL) * activeIdx) / 3
+    const laneFar1 = farL + ((farR - farL) * (activeIdx + 1)) / 3
+    const laneNear0 = nearL + ((nearR - nearL) * activeIdx) / 3
+    const laneNear1 = nearL + ((nearR - nearL) * (activeIdx + 1)) / 3
+    ctx.fillStyle = `${color}22`
+    ctx.beginPath()
+    ctx.moveTo(laneFar0, horizonY)
+    ctx.lineTo(laneFar1, horizonY)
+    ctx.lineTo(laneNear1, floorY)
+    ctx.lineTo(laneNear0, floorY)
+    ctx.closePath()
+    ctx.fill()
+
+    // Scrolling horizontal depth ties + synthwave speed rings
+    const tieCount = 8
+    for (let i = 0; i < tieCount; i++) {
+      const z = ((i + (1 - st.scrollPhase)) / tieCount) * 1.0
+      const p = proj(0, z)
+      ctx.strokeStyle = 'rgba(244, 114, 182, 0.35)'
+      ctx.lineWidth = Math.max(1.5, 3.2 * p.scale)
+      ctx.beginPath()
+      ctx.moveTo(cx - p.halfW, p.y)
+      ctx.lineTo(cx + p.halfW, p.y)
+      ctx.stroke()
+
+      if (i % 2 === 0) {
+        ctx.strokeStyle = i % 4 === 0 ? 'rgba(34, 229, 255, 0.32)' : 'rgba(244, 114, 182, 0.30)'
+        ctx.lineWidth = Math.max(2, 4.5 * p.scale)
+        ctx.beginPath()
+        ctx.arc(cx, p.y - p.halfW * 0.15, p.halfW * 1.15, Math.PI, 0)
+        ctx.stroke()
+      }
+    }
+
+    // 4 vertical lane rails (outer glowing edges + 2 dashed inner dividers)
+    for (let r = 0; r <= 3; r++) {
+      const fx = farL + ((farR - farL) * r) / 3
+      const nx = nearL + ((nearR - nearL) * r) / 3
+      const outer = r === 0 || r === 3
+      ctx.strokeStyle = outer ? color : 'rgba(248, 250, 252, 0.45)'
+      ctx.shadowColor = outer ? color : 'transparent'
+      ctx.shadowBlur = outer ? 12 : 0
+      ctx.lineWidth = outer ? 4 : 2
+      if (!outer) ctx.setLineDash([12, 10])
+      ctx.beginPath()
+      ctx.moveTo(fx, horizonY)
+      ctx.lineTo(nx, floorY)
+      ctx.stroke()
+      ctx.setLineDash([])
+    }
+    ctx.shadowBlur = 0
+
+    // 3. Draw 3D obstacles & collectibles sorted far -> near (z descending)
+    const sorted = [...ls.entities].sort((a, b) => b.z - a.z)
+    for (const e of sorted) {
+      if (e.z > 1.15 || e.z < -0.1) continue
+      drawDepthRushEntity(ctx, e, proj, st.timeMs)
+    }
+
+    // 4. Draw player representation according to variant
+    const playerP = proj(ls.visualLane, 0.04)
+    const boosted = st.timeMs < ls.boostUntilMs
+    const invulnBlink = st.timeMs < ls.invulnUntilMs && Math.floor(st.timeMs / 80) % 2 === 0
+    if (!invulnBlink) {
+      drawHoverboardRider(ctx, playerP.x, playerP.y, Math.min(rect.h * 0.30, lw * 0.40), ls, color, st.timeMs, boosted)
+    }
+
+    // 5. Pickup floating badge
+    if (ls.lastPickup && st.timeMs - ls.lastPickup.atMs < 700) {
+      const pAge = (st.timeMs - ls.lastPickup.atMs) / 700
+      ctx.save()
+      ctx.globalAlpha = 1 - pAge
+      ctx.fillStyle = ls.lastPickup.color
+      ctx.font = `italic 900 ${Math.max(20, Math.round(rect.h * 0.036))}px "Arial Black", sans-serif`
+      ctx.textAlign = 'center'
+      ctx.fillText(ls.lastPickup.text, playerP.x, playerP.y - rect.h * 0.28 - pAge * 36)
+      ctx.restore()
+    }
+
+    // 6. Unified crash impact FX
+    if (hitAge >= 0 && hitAge < 700) {
+      drawHitImpactFx(ctx, rect, {
+        laneLeftX: lx0 + 4,
+        laneRightX: lx1 - 4,
+        hitX: playerP.x,
+        hitY: playerP.y - rect.h * 0.14,
+        hitAgeMs: hitAge,
+        pillText: '💥 CRASH! −1 ❤',
+      })
+    }
+
+    // 7. Bottom lane score & hearts strip + live L/C/R lean gauge on all 3 Depth Rush versions
+    {
+      const gw = Math.min(lw - 40, 170)
+      const gy = rect.y + rect.h * 0.865
+      ctx.save()
+      ctx.fillStyle = 'rgba(8, 13, 24, 0.78)'
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      ctx.roundRect(cx - gw / 2, gy, gw, 18, 9)
+      ctx.fill()
+      ctx.stroke()
+      // L / C / R zone ticks
+      ctx.fillStyle = ls.laneIdx === -1 ? color : '#94a3b8'
+      ctx.font = '900 10px system-ui, sans-serif'
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('◀ L', cx - gw * 0.34, gy + 9)
+      ctx.fillStyle = ls.laneIdx === 0 ? color : '#94a3b8'
+      ctx.fillText('C', cx, gy + 9)
+      ctx.fillStyle = ls.laneIdx === 1 ? color : '#94a3b8'
+      ctx.fillText('R ▶', cx + gw * 0.34, gy + 9)
+      // Live lean marker dot
+      const dotX = cx + ls.lean * (gw * 0.42)
+      ctx.fillStyle = boosted ? GOLD : color
+      ctx.shadowColor = boosted ? GOLD : color
+      ctx.shadowBlur = 10
+      ctx.beginPath()
+      ctx.arc(dotX, gy + 9, 6.5, 0, Math.PI * 2)
+      ctx.fill()
+      ctx.restore()
+    }
+
+    ctx.save()
+    ctx.fillStyle = 'rgba(8, 13, 24, 0.82)'
+    ctx.strokeStyle = color
+    ctx.lineWidth = 2
+    const pillW = Math.min(lw - 24, 210)
+    ctx.beginPath()
+    ctx.roundRect(cx - pillW / 2, rect.y + rect.h * 0.905, pillW, 30, 10)
+    ctx.fill()
+    ctx.stroke()
+    ctx.fillStyle = '#ffffff'
+    ctx.font = '800 14px system-ui, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const hearts = '♥'.repeat(ls.lives) + '♡'.repeat(Math.max(0, DEPTH_RUSH_TUNING.lives - ls.lives))
+    ctx.fillText(`${hearts}  ·  ${ls.score} pts  ·  🪙 ${ls.coins}`, cx, rect.y + rect.h * 0.905 + 15)
+    ctx.restore()
+
+    ctx.restore()
+  }
+
+  if (!solo) drawCentreDivider(ctx, rect)
+
+  // Prominent top HUD + unmistakable Version Badge
+  drawTopHud(
+    ctx,
+    rect,
+    GAMES['cyber-hoverboard'].title,
+    `${st.lanes.P1.score} PTS`,
+    `${st.lanes.P2.score} PTS`,
+    `${mm}:${ss}`,
+  )
+}
+
+function drawDepthRushEntity(
+  ctx: CanvasRenderingContext2D,
+  e: RushEntity,
+  proj: (lanePos: number, z: number, elev?: number) => { x: number; y: number; scale: number; halfW: number; laneW: number },
+  timeMs: number,
+) {
+  const p = proj(e.laneIdx, e.z)
+  const w = p.laneW * 0.78
+  ctx.save()
+  ctx.globalAlpha = Math.min(1, Math.max(0.18, 1.15 - e.z * 0.85))
+
+  if (e.kind === 'coin') {
+    const bob = Math.sin(timeMs * 0.008 + e.z * 8) * 6 * p.scale
+    const cy = p.y - 38 * p.scale + bob
+    const r = Math.max(6, w * 0.24)
+    const spinW = Math.max(r * 0.28, Math.abs(Math.cos(timeMs * 0.006 + e.z * 5)) * r)
+    ctx.fillStyle = GOLD
+    ctx.strokeStyle = '#ffffff'
+    ctx.shadowColor = GOLD
+    ctx.shadowBlur = 14
+    ctx.lineWidth = Math.max(1.5, 2.5 * p.scale)
+    ctx.beginPath()
+    ctx.ellipse(p.x, cy, spinW, r, 0, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+  } else if (e.kind === 'boost') {
+    const cy = p.y - 44 * p.scale
+    const r = Math.max(10, w * 0.3)
+    ctx.fillStyle = 'rgba(34, 229, 255, 0.32)'
+    ctx.strokeStyle = P1_COLOR
+    ctx.shadowColor = P1_COLOR
+    ctx.shadowBlur = 18
+    ctx.lineWidth = Math.max(2, 3 * p.scale)
+    ctx.beginPath()
+    ctx.arc(p.x, cy, r, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    ctx.font = `${Math.round(r * 1.25)}px system-ui, sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('⚡', p.x, cy)
+  } else if (e.kind === 'ramp') {
+    const h = Math.max(12, w * 0.45)
+    ctx.fillStyle = 'rgba(255, 216, 77, 0.88)'
+    ctx.strokeStyle = '#ffffff'
+    ctx.shadowColor = GOLD
+    ctx.shadowBlur = 14
+    ctx.lineWidth = Math.max(2, 3 * p.scale)
+    ctx.beginPath()
+    ctx.moveTo(p.x - w * 0.46, p.y)
+    ctx.lineTo(p.x + w * 0.46, p.y)
+    ctx.lineTo(p.x + w * 0.32, p.y - h)
+    ctx.lineTo(p.x - w * 0.32, p.y - h)
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    ctx.fillStyle = '#080d18'
+    ctx.font = `900 ${Math.max(10, Math.round(h * 0.55))}px system-ui, sans-serif`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText('▲▲', p.x, p.y - h * 0.48)
+  } else if (e.kind === 'wide-jump') {
+    // Full-track 3-lane glowing jump hurdle — impossible to lean around, forces a jump!
+    const fullW = p.halfW * 2.02
+    const h = Math.max(16, w * 0.52)
+    ctx.fillStyle = 'rgba(255, 51, 85, 0.9)'
+    ctx.strokeStyle = GOLD
+    ctx.shadowColor = RED
+    ctx.shadowBlur = 18
+    ctx.lineWidth = Math.max(2.5, 4 * p.scale)
+    ctx.beginPath()
+    ctx.roundRect(p.x - fullW / 2, p.y - h, fullW, h, Math.max(4, 8 * p.scale))
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    if (p.scale > 0.3) {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = `900 ${Math.max(11, Math.round(h * 0.5))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('▲▲ JUMP! ▲▲', p.x, p.y - h / 2)
+    }
+  } else if (e.kind === 'low-barrier') {
+    const h = Math.max(14, w * 0.46)
+    ctx.fillStyle = 'rgba(255, 51, 85, 0.86)'
+    ctx.strokeStyle = GOLD
+    ctx.shadowColor = RED
+    ctx.shadowBlur = 14
+    ctx.lineWidth = Math.max(2, 3.5 * p.scale)
+    ctx.beginPath()
+    ctx.roundRect(p.x - w / 2, p.y - h, w, h, Math.max(4, 8 * p.scale))
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    if (p.scale > 0.35) {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = `900 ${Math.max(10, Math.round(h * 0.48))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('▲ JUMP', p.x, p.y - h / 2)
+    }
+  } else if (e.kind === 'high-gate') {
+    const postH = Math.max(36, w * 1.32)
+    const barH = Math.max(12, w * 0.36)
+    ctx.strokeStyle = '#94a3b8'
+    ctx.lineWidth = Math.max(3, 6 * p.scale)
+    ctx.beginPath()
+    ctx.moveTo(p.x - w * 0.46, p.y)
+    ctx.lineTo(p.x - w * 0.46, p.y - postH)
+    ctx.moveTo(p.x + w * 0.46, p.y)
+    ctx.lineTo(p.x + w * 0.46, p.y - postH)
+    ctx.stroke()
+
+    ctx.fillStyle = 'rgba(255, 51, 85, 0.9)'
+    ctx.strokeStyle = GOLD
+    ctx.shadowColor = RED
+    ctx.shadowBlur = 16
+    ctx.lineWidth = Math.max(2, 3.5 * p.scale)
+    ctx.beginPath()
+    ctx.roundRect(p.x - w * 0.5, p.y - postH, w, barH, Math.max(4, 8 * p.scale))
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+    if (p.scale > 0.35) {
+      ctx.fillStyle = '#ffffff'
+      ctx.font = `900 ${Math.max(10, Math.round(barH * 0.52))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText('▼ DUCK', p.x, p.y - postH + barH / 2)
+    }
+  } else {
+    // full-pillar (subway train / neon wall block)
+    const h = Math.max(40, w * 1.45)
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.94)'
+    ctx.strokeStyle = RED
+    ctx.shadowColor = RED
+    ctx.shadowBlur = 16
+    ctx.lineWidth = Math.max(2.5, 4 * p.scale)
+    ctx.beginPath()
+    ctx.roundRect(p.x - w * 0.46, p.y - h, w * 0.92, h, Math.max(5, 10 * p.scale))
+    ctx.fill()
+    ctx.stroke()
+    // Glowing red X hazard front
+    ctx.shadowBlur = 0
+    ctx.strokeStyle = 'rgba(255, 51, 85, 0.85)'
+    ctx.lineWidth = Math.max(2, 3.5 * p.scale)
+    ctx.beginPath()
+    ctx.moveTo(p.x - w * 0.28, p.y - h * 0.78)
+    ctx.lineTo(p.x + w * 0.28, p.y - h * 0.22)
+    ctx.moveTo(p.x + w * 0.28, p.y - h * 0.78)
+    ctx.lineTo(p.x - w * 0.28, p.y - h * 0.22)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawHoverboardRider(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  floorY: number,
+  h: number,
+  ls: DepthRushLaneState,
+  color: string,
+  timeMs: number,
+  boosted: boolean,
+) {
+  const hoverBob = Math.sin(timeMs * 0.01) * 5
+  const jumpPx = ls.jumpHeight * h * 0.68
+  const boardY = floorY - 12 - jumpPx + hoverBob
+  const tilt = ls.lean * 0.3
+  const crouchScale = ls.crouching ? 0.56 : 1.0
+  const accent = boosted ? GOLD : color
+
+  ctx.save()
+  // Ground glow shadow
+  const shScale = Math.max(0.4, 1 - ls.jumpHeight * 0.35)
+  ctx.fillStyle = `${accent}44`
+  ctx.beginPath()
+  ctx.ellipse(x, floorY + 2, h * 0.32 * shScale, h * 0.065 * shScale, 0, 0, Math.PI * 2)
+  ctx.fill()
+
+  ctx.translate(x, boardY)
+  ctx.rotate(tilt)
+
+  // Jet thruster trail under the board
+  const flameH = (12 + Math.sin(timeMs * 0.04) * 5) * (boosted ? 1.7 : 1.0)
+  ctx.fillStyle = boosted ? GOLD : '#f472b6'
+  ctx.beginPath()
+  ctx.ellipse(-h * 0.12, 8, h * 0.06, flameH, 0, 0, Math.PI * 2)
+  ctx.ellipse(h * 0.12, 8, h * 0.06, flameH, 0, 0, Math.PI * 2)
+  ctx.fill()
+
+  // Glowing futuristic hoverboard deck
+  ctx.fillStyle = '#0f172a'
+  ctx.strokeStyle = accent
+  ctx.shadowColor = accent
+  ctx.shadowBlur = 18
+  ctx.lineWidth = 4
+  ctx.beginPath()
+  ctx.ellipse(0, 0, h * 0.34, h * 0.085, 0, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.stroke()
+
+  // Surfer silhouette standing/crouching on the hoverboard
+  const hipY = -h * 0.36 * crouchScale
+  const shY = -h * 0.68 * crouchScale
+  const headY = shY - h * 0.13
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = Math.max(5, h * 0.058)
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  // Wide surf stance legs
+  ctx.moveTo(-h * 0.14, -4)
+  ctx.lineTo(-h * 0.07, hipY)
+  ctx.moveTo(h * 0.14, -4)
+  ctx.lineTo(h * 0.07, hipY)
+  // Torso
+  ctx.moveTo(0, hipY)
+  ctx.lineTo(0, shY)
+  // Balancing arms out wide
+  ctx.moveTo(0, shY + h * 0.04)
+  ctx.lineTo(-h * 0.28, shY + h * 0.12 - ls.lean * h * 0.08)
+  ctx.moveTo(0, shY + h * 0.04)
+  ctx.lineTo(h * 0.28, shY + h * 0.12 + ls.lean * h * 0.08)
+  ctx.stroke()
+
+  // Head
+  ctx.fillStyle = accent
+  ctx.beginPath()
+  ctx.arc(0, headY, h * 0.1, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+}
+
+function drawKatanaRibbon(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  trail: readonly BladePoint[],
+  color: string,
+  timeMs: number,
+) {
+  if (trail.length < 2) return
+  ctx.save()
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  for (let i = 1; i < trail.length; i++) {
+    const a = toScreen(rect, trail[i - 1])
+    const b = toScreen(rect, trail[i])
+    const age = Math.max(0, 1 - (timeMs - trail[i].atMs) / 200)
+    const frac = i / (trail.length - 1)
+    const w = Math.max(2, frac * 14 * rect.scale)
+    ctx.globalAlpha = age * frac * 0.92
+    ctx.strokeStyle = color
+    ctx.shadowColor = color
+    ctx.shadowBlur = 16
+    ctx.lineWidth = w
+    ctx.beginPath()
+    ctx.moveTo(a.x, a.y)
+    ctx.lineTo(b.x, b.y)
+    ctx.stroke()
+
+    ctx.strokeStyle = '#ffffff'
+    ctx.shadowBlur = 0
+    ctx.lineWidth = Math.max(1.5, w * 0.36)
+    ctx.beginPath()
+    ctx.moveTo(a.x, a.y)
+    ctx.lineTo(b.x, b.y)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+function drawFruitSlice(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  st: FruitState,
+  cals: Record<Lane, Calibration>,
+) {
+  drawCentreDivider(ctx, rect)
+  const durMs = st.config.timeLimitMs ?? FRUIT_TUNING.durationMs
+  const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
+
+  for (const lane of activeLanes()) {
+    const ls = st.lanes[lane]
+    const cal = cals[lane]
+    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
+    const lx0 = activeSoloHud?.pureSolo ? rect.x + 8 : lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
+    const lx1 = activeSoloHud?.pureSolo ? rect.x + rect.w - 8 : lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
+    const bombAge = st.timeMs - ls.lastBombMs
+    const shakeX = bombAge >= 0 && bombAge < 180 ? Math.sin(bombAge * 0.14) * (1 - bombAge / 180) * 10 * rect.scale : 0
+
+    ctx.save()
+    if (shakeX !== 0) ctx.translate(shakeX, 0)
+
+    // 1. Juice splash bursts on the backdrop
+    for (const sp of ls.splashes) {
+      const age = (st.timeMs - sp.atMs) / 900
+      if (age < 0 || age >= 1) continue
+      const p = toScreen(rect, fromLocal(cal, sp.u, sp.v))
+      ctx.save()
+      ctx.globalAlpha = (1 - age) * 0.65
+      ctx.fillStyle = sp.color
+      const baseR = (20 + age * 26) * rect.scale
+      for (let d = 0; d < 7; d++) {
+        const ang = (d / 7) * Math.PI * 2 + sp.u * 4
+        const distPx = baseR * (0.55 + (d % 3) * 0.35)
+        ctx.beginPath()
+        ctx.arc(p.x + Math.cos(ang) * distPx, p.y + Math.sin(ang) * distPx, (5 + (d % 2) * 4) * rect.scale, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
+    }
+
+    // 2. Tumbling sliced fruit halves
+    for (const h of ls.halves) {
+      const p = toScreen(rect, fromLocal(cal, h.u, h.v))
+      const spec = FRUIT_SPECS[h.kind]
+      const r = Math.max(16, FRUIT_TUNING.fruitRadiusH * cal.H * rect.scale * spec.radiusScale)
+      const alpha = Math.max(0, 1 - (st.timeMs - h.bornMs) / 1400)
+      ctx.save()
+      ctx.globalAlpha = alpha
+      ctx.translate(p.x, p.y)
+      ctx.rotate(h.rot)
+      // Outer rind semicircle + inner juicy flesh
+      ctx.fillStyle = spec.color
+      ctx.beginPath()
+      ctx.arc(0, 0, r, h.side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, h.side < 0 ? Math.PI * 1.5 : Math.PI * 0.5)
+      ctx.closePath()
+      ctx.fill()
+      ctx.fillStyle = spec.flesh
+      ctx.beginPath()
+      ctx.arc(0, 0, r * 0.78, h.side < 0 ? Math.PI * 0.5 : -Math.PI * 0.5, h.side < 0 ? Math.PI * 1.5 : Math.PI * 0.5)
+      ctx.closePath()
+      ctx.fill()
+      ctx.restore()
+    }
+
+    // 3. Airborne whole fruits & pulsing bombs
+    for (const it of ls.items) {
+      if (it.sliced) continue
+      const p = toScreen(rect, fromLocal(cal, it.u, it.v))
+      const spec = FRUIT_SPECS[it.kind]
+      const r = Math.max(18, FRUIT_TUNING.fruitRadiusH * cal.H * rect.scale * spec.radiusScale)
+      ctx.save()
+      ctx.translate(p.x, p.y)
+      ctx.rotate(it.rot)
+      if (it.kind === 'bomb') {
+        const pulse = 0.7 + 0.3 * Math.sin(st.timeMs * 0.025)
+        ctx.strokeStyle = RED
+        ctx.shadowColor = RED
+        ctx.shadowBlur = 18
+        ctx.setLineDash([7, 5])
+        ctx.lineWidth = Math.max(3, 4 * rect.scale)
+        ctx.beginPath()
+        ctx.arc(0, 0, r * (1.14 + 0.08 * pulse), 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.setLineDash([])
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)'
+        ctx.beginPath()
+        ctx.arc(0, 0, r * 0.96, 0, Math.PI * 2)
+        ctx.fill()
+      } else {
+        ctx.fillStyle = `${spec.color}38`
+        ctx.strokeStyle = it.kind === 'starfruit' ? GOLD : spec.color
+        ctx.shadowColor = it.kind === 'starfruit' ? GOLD : spec.color
+        ctx.shadowBlur = 14
+        ctx.lineWidth = 3
+        ctx.beginPath()
+        ctx.arc(0, 0, r, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.stroke()
+      }
+      ctx.shadowBlur = 0
+      ctx.font = `${Math.round(r * 1.45)}px "Apple Color Emoji", "Segoe UI Emoji", system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(spec.emoji, 0, 1)
+      ctx.restore()
+    }
+
+    // 4. Glowing katana blade trails on both wrists
+    drawKatanaRibbon(ctx, rect, ls.lTrail, color, st.timeMs)
+    drawKatanaRibbon(ctx, rect, ls.rTrail, color, st.timeMs)
+
+    // 5. Score / combo popup
+    if (ls.lastPopup && st.timeMs - ls.lastPopup.atMs < 700) {
+      const pp = toScreen(rect, fromLocal(cal, ls.lastPopup.u, ls.lastPopup.v))
+      const age = (st.timeMs - ls.lastPopup.atMs) / 700
+      ctx.save()
+      ctx.globalAlpha = 1 - age
+      ctx.fillStyle = ls.lastPopup.color
+      ctx.font = `italic 900 ${Math.max(22, Math.round(rect.h * 0.038))}px "Arial Black", sans-serif`
+      ctx.textAlign = 'center'
+      ctx.fillText(ls.lastPopup.text, pp.x, pp.y - 22 - age * 28)
+      ctx.restore()
+    }
+
+    // 6. Unified bomb explosion FX
+    if (bombAge >= 0 && bombAge < 700) {
+      const bp = ls.lastBombPos
+        ? toScreen(rect, fromLocal(cal, ls.lastBombPos.u, ls.lastBombPos.v))
+        : { x: (lx0 + lx1) / 2, y: rect.y + rect.h * 0.5 }
+      drawHitImpactFx(ctx, rect, {
+        laneLeftX: lx0,
+        laneRightX: lx1,
+        hitX: Math.max(lx0 + 44, Math.min(lx1 - 44, bp.x)),
+        hitY: bp.y,
+        hitAgeMs: bombAge,
+        pillText: `💣 BOOM! −${FRUIT_TUNING.bombPenalty}`,
+        sparks: ['💥', '💣', '🔥', '⚡', '💨'],
+      })
+    }
+    ctx.restore()
+  }
+
+  drawTopHud(
+    ctx,
+    rect,
+    GAMES['fruit-slice'].title,
+    `${st.lanes.P1.score} PTS`,
+    `${st.lanes.P2.score} PTS`,
+    `0:${String(remS).padStart(2, '0')}`,
+  )
+}
+
+/**
+ * Draws single-driver (P1) VR Browse 2-stage Switch Mode side indicators
+ * (chest-elbow clutch -> live card-slide progress).
+ */
+export function drawVrHandArrows(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  nav: {
+    mode: 'idle' | 'engaged' | 'locked'
+    activeZone: 'prev' | 'next' | null
+    zoneProgress: number
+    slideProgress: number
+  },
+  flash?: { dir: 'prev' | 'next'; active: boolean } | null,
+) {
+  ctx.save()
+  const zTop = rect.y + rect.h * 0.3
+  const zH = rect.h * 0.4
+  const zW = Math.min(rect.w * 0.17, 175)
+
+  const drawSideCard = (side: 'prev' | 'next') => {
+    const isLeft = side === 'prev'
+    const zx = isLeft ? rect.x + rect.w * 0.025 : rect.x + rect.w - zW - rect.w * 0.025
+    const hovered = nav.activeZone === side
+    const flashed = Boolean(flash?.active && flash.dir === side)
+    const prog = hovered ? nav.zoneProgress : 0
+    const col = flashed
+      ? '#34d399'
+      : hovered
+        ? '#22e5ff'
+        : nav.mode === 'engaged'
+          ? '#c084fc'
+          : 'rgba(148, 163, 184, 0.42)'
+
+    ctx.fillStyle = flashed
+      ? 'rgba(52, 211, 153, 0.28)'
+      : hovered
+        ? 'rgba(34, 229, 255, 0.22)'
+        : nav.mode === 'engaged'
+          ? 'rgba(88, 28, 135, 0.28)'
+          : 'rgba(15, 23, 42, 0.48)'
+    ctx.strokeStyle = col
+    ctx.lineWidth = hovered || flashed ? 4 : nav.mode === 'engaged' ? 3 : 2
+    ctx.beginPath()
+    ctx.roundRect(zx, zTop, zW, zH, 22)
+    ctx.fill()
+    ctx.stroke()
+
+    if (prog > 0.01) {
+      const fillH = zH * prog
+      ctx.fillStyle = 'rgba(34, 229, 255, 0.34)'
+      ctx.beginPath()
+      ctx.roundRect(zx, zTop + zH - fillH, zW, fillH, 22)
+      ctx.fill()
+    }
+
+    const cx = zx + zW / 2
+    const cy = zTop + zH / 2
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = flashed ? '#34d399' : hovered ? '#ffffff' : nav.mode === 'engaged' ? '#f3e8ff' : '#94a3b8'
+    ctx.font = `900 ${Math.round(Math.min(48, zW * 0.34))}px system-ui, sans-serif`
+    ctx.fillText(isLeft ? '◀' : '▶', cx, cy - 18)
+    ctx.font = `900 ${Math.round(Math.min(16, zW * 0.12))}px system-ui, sans-serif`
+    ctx.fillText(isLeft ? 'SLIDE RIGHT' : 'SLIDE LEFT', cx, cy + 18)
+    ctx.fillStyle = '#94a3b8'
+    ctx.font = `800 ${Math.round(Math.min(13, zW * 0.095))}px system-ui, sans-serif`
+    ctx.fillText(isLeft ? 'PREV GAME' : 'NEXT GAME', cx, cy + 38)
+  }
+
+  drawSideCard('prev')
+  drawSideCard('next')
+  ctx.restore()
+}
+
+/**
+ * High-contrast Switch-Mode Silhouette overlay for both VR Browse (PIP mirror) and Camera Lab.
+ * Clearly shows:
+ * - Dashed horizontal CHEST-ENGAGE LINE across P1's torso
+ * - Color-coded Shoulder, Elbow (with pulsing clutch ring), and Wrist dots (cyan=idle, violet=engaged, green=sliding, red=lost)
+ * - Live Anchor -> Wrist drag vector arrow showing exact slide direction & progress
+ */
+export function drawVrSwitchSilhouette(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  frame: FrameInput | null,
+  nav: {
+    mode: 'idle' | 'engaged' | 'locked'
+    clutchHand: 'left' | 'right' | null
+    slideProgress: number
+    zoneProgress: number
+    chestLineY: number | null
+    anchor: { x: number; y: number } | null
+    clutchPoint: { x: number; y: number } | null
+  },
+) {
+  const pf = frame?.players.P1
+  if (!pf || !pf.valid) return
+
+  ctx.save()
+  const scale = Math.max(0.4, rect.scale)
+
+  // 1. Dashed horizontal Chest-Engage Line spanning P1's upper body
+  if (nav.chestLineY !== null && pf.display.lShoulder.ok && pf.display.rShoulder.ok) {
+    const lS = toScreen(rect, pf.display.lShoulder)
+    const rS = toScreen(rect, pf.display.rShoulder)
+    const cx = (lS.x + rS.x) / 2
+    const span = Math.max(60, Math.abs(rS.x - lS.x) * 1.45)
+    const lineP = toScreen(rect, { x: 0, y: nav.chestLineY })
+    const lineCol = nav.mode === 'engaged' ? '#c084fc' : nav.mode === 'locked' ? '#34d399' : 'rgba(255, 216, 77, 0.78)'
+
+    ctx.strokeStyle = lineCol
+    ctx.lineWidth = Math.max(1.5, 2.5 * scale)
+    ctx.setLineDash([7, 5])
+    ctx.beginPath()
+    ctx.moveTo(cx - span, lineP.y)
+    ctx.lineTo(cx + span, lineP.y)
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    ctx.fillStyle = lineCol
+    ctx.font = `900 ${Math.max(9, Math.round(12 * scale))}px system-ui, sans-serif`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'bottom'
+    ctx.fillText('CHEST LINE', cx - span, lineP.y - 3)
+  }
+
+  // 2. Upper-body bones (highlight active clutch arm)
+  const clutchEl: JointName | null = nav.clutchHand === 'left' ? 'lElbow' : nav.clutchHand === 'right' ? 'rElbow' : null
+  const clutchWr: JointName | null = nav.clutchHand === 'left' ? 'lWrist' : nav.clutchHand === 'right' ? 'rWrist' : null
+  const sliding = nav.mode === 'engaged' && nav.zoneProgress > 0.05
+  const activeCol = nav.mode === 'locked' ? '#34d399' : sliding ? '#34d399' : '#c084fc'
+
+  ctx.lineCap = 'round'
+  for (const [a, b] of BONES) {
+    const ja = pf.display[a]
+    const jb = pf.display[b]
+    if (!ja.ok || !jb.ok) continue
+    const isClutchBone =
+      nav.mode !== 'idle' && (a === clutchEl || b === clutchEl || a === clutchWr || b === clutchWr)
+    ctx.strokeStyle = isClutchBone ? activeCol : 'rgba(34, 229, 255, 0.72)'
+    ctx.lineWidth = isClutchBone ? Math.max(3, 6 * scale) : Math.max(2, 3.5 * scale)
+    const pa = toScreen(rect, ja)
+    const pb = toScreen(rect, jb)
+    ctx.beginPath()
+    ctx.moveTo(pa.x, pa.y)
+    ctx.lineTo(pb.x, pb.y)
+    ctx.stroke()
+  }
+
+  // Head circle
+  if (pf.display.nose.ok) {
+    const n = toScreen(rect, pf.display.nose)
+    ctx.strokeStyle = 'rgba(34, 229, 255, 0.8)'
+    ctx.lineWidth = Math.max(2, 3 * scale)
+    ctx.beginPath()
+    ctx.arc(n.x, n.y, Math.max(6, 14 * scale), 0, Math.PI * 2)
+    ctx.stroke()
+  }
+
+  // 3. Color-coded Shoulder, Elbow, and Wrist dots (so user clearly sees tracking & occlusion!)
+  const keyJoints: readonly JointName[] = ['lShoulder', 'rShoulder', 'lElbow', 'rElbow', 'lWrist', 'rWrist']
+  const baseR = Math.max(4.5, 8.5 * scale)
+  for (const jn of keyJoints) {
+    const pt = pf.display[jn]
+    const isElbow = jn === 'lElbow' || jn === 'rElbow'
+    const isWrist = jn === 'lWrist' || jn === 'rWrist'
+    const isClutch = nav.mode !== 'idle' && (jn === clutchEl || jn === clutchWr)
+
+    if (!pt.ok) {
+      // If wrist/elbow is lost, draw a small red warning dot near its last known coords if valid
+      if (pt.x > 0 || pt.y > 0) {
+        const sp = toScreen(rect, pt)
+        ctx.fillStyle = '#ff3355'
+        ctx.beginPath()
+        ctx.arc(sp.x, sp.y, baseR * 0.75, 0, Math.PI * 2)
+        ctx.fill()
+      }
+      continue
+    }
+
+    const sp = toScreen(rect, pt)
+    const col = isClutch ? activeCol : isElbow ? '#ffd84d' : isWrist ? '#22e5ff' : '#94a3b8'
+    const r = isClutch ? baseR * 1.3 : isElbow || isWrist ? baseR : baseR * 0.75
+
+    // Pulsing ring around engaged elbow
+    if (jn === clutchEl && nav.mode === 'engaged') {
+      ctx.strokeStyle = activeCol
+      ctx.lineWidth = Math.max(2, 3 * scale)
+      ctx.beginPath()
+      ctx.arc(sp.x, sp.y, r + Math.max(4, 7 * scale), 0, Math.PI * 2)
+      ctx.stroke()
+    }
+
+    ctx.fillStyle = col
+    ctx.beginPath()
+    ctx.arc(sp.x, sp.y, r, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#020617'
+    ctx.beginPath()
+    ctx.arc(sp.x, sp.y, r * 0.42, 0, Math.PI * 2)
+    ctx.fill()
+  }
+
+  // 4. Live Anchor -> Wrist drag vector arrow when Switch Mode is engaged
+  if (nav.mode === 'engaged' && nav.anchor && nav.clutchPoint) {
+    const a = toScreen(rect, nav.anchor)
+    const b = toScreen(rect, nav.clutchPoint)
+    // Anchor tick
+    ctx.strokeStyle = '#ffd84d'
+    ctx.lineWidth = Math.max(2, 3 * scale)
+    ctx.beginPath()
+    ctx.moveTo(a.x, a.y - Math.max(8, 14 * scale))
+    ctx.lineTo(a.x, a.y + Math.max(8, 14 * scale))
+    ctx.stroke()
+
+    // Live drag line from anchor to current wrist
+    if (Math.abs(b.x - a.x) > 4) {
+      ctx.strokeStyle = '#34d399'
+      ctx.lineWidth = Math.max(3, 5 * scale)
+      ctx.beginPath()
+      ctx.moveTo(a.x, a.y)
+      ctx.lineTo(b.x, a.y)
+      ctx.stroke()
+
+      // Arrowhead
+      const dir = b.x > a.x ? 1 : -1
+      const ah = Math.max(6, 11 * scale)
+      ctx.fillStyle = '#34d399'
+      ctx.beginPath()
+      ctx.moveTo(b.x + dir * ah, a.y)
+      ctx.lineTo(b.x - dir * ah * 0.5, a.y - ah * 0.7)
+      ctx.lineTo(b.x - dir * ah * 0.5, a.y + ah * 0.7)
+      ctx.closePath()
+      ctx.fill()
+    }
+  }
+
+  ctx.restore()
+}
+

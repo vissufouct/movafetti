@@ -8,8 +8,6 @@ import { targetForLane } from '../games/pose-wall'
 import type { LaserState } from '../games/laser-dodge'
 import type { RhythmState } from '../games/rhythm-strike'
 import { cueSideForLane, cueTargetPx } from '../games/rhythm-strike'
-import type { CopycatState } from '../games/pose-copycat'
-import { WALL_POSES } from '../games/pose-wall'
 import type { VolleyState } from '../games/puppet-volley'
 import { courtToDisplay } from '../games/puppet-volley'
 import type { BrawlState } from '../games/avatar-brawl'
@@ -18,6 +16,8 @@ import type { PunchState } from '../games/punch-lines'
 import type { BugState } from '../games/bug-smash'
 import type { JuggleState } from '../games/sky-juggle'
 import type { MemoryState } from '../games/pose-memory'
+import type { DepthRushState } from '../games/depth-rush'
+import type { FruitState } from '../games/fruit-slice'
 
 export type SimCommand = {
   action: SyntheticAction
@@ -90,17 +90,6 @@ export function computeSimCommand(
             cue.kind === 'punch' ? (side === 'l' ? 'lWrist' : 'rWrist') : (side === 'l' ? 'lAnkle' : 'rAnkle')
           return { action: 'relaxed', override: { [joint]: pt } }
         }
-      }
-      return { action: 'relaxed' }
-    }
-
-    case 'pose-copycat': {
-      const st = state as CopycatState
-      if (st.phase === 'leader-hold' && st.leader === lane) {
-        return { action: 'relaxed', descriptor: WALL_POSES[(st.turn + 1) % WALL_POSES.length].desc }
-      }
-      if (st.phase === 'follower-copy' && st.follower === lane && st.lockedTarget) {
-        return { action: 'relaxed', descriptor: st.lockedTarget }
       }
       return { action: 'relaxed' }
     }
@@ -234,6 +223,66 @@ export function computeSimCommand(
     case 'jump-tug': {
       const period = skill === 'good' ? (lane === 'P1' ? 0.38 : 0.44) : 0.65
       return { action: (tSec + laneBias) % period < period * 0.45 ? 'jump' : 'relaxed' }
+    }
+
+    case 'cyber-hoverboard': {
+      const st = state as DepthRushState
+      const ls = st.lanes[lane]
+      const reactZ = skill === 'good' ? 0.44 : 0.28
+      const upcoming = ls.entities
+        .filter((e) => !e.resolved && e.z > 0.02 && e.z <= reactZ)
+        .sort((a, b) => a.z - b.z)
+      const steerTo = (targetLane: -1 | 0 | 1): SimCommand => {
+        // V1 & V3 steer by tilting torso (lean left = 108°, center = 90°, lean right = 72°)
+        if (targetLane === 0) return { action: 'relaxed' }
+        return {
+          action: 'relaxed',
+          descriptor: {
+            torso: targetLane === -1 ? 108 : 72,
+            lUpperArm: 225,
+            lForearm: 245,
+            rUpperArm: 315,
+            rForearm: 295,
+            lThigh: 266,
+            lShin: 270,
+            rThigh: 274,
+            rShin: 270,
+          },
+        }
+      }
+      const wideJump = upcoming.find((e) => e.kind === 'wide-jump')
+      if (wideJump) return { action: 'jump' }
+      const hazardInMyLane = upcoming.find(
+        (e) => e.laneIdx === ls.laneIdx && (e.kind === 'low-barrier' || e.kind === 'high-gate' || e.kind === 'full-pillar'),
+      )
+      if (hazardInMyLane) {
+        if (hazardInMyLane.kind === 'low-barrier') return { action: 'jump' }
+        if (hazardInMyLane.kind === 'high-gate') return { action: 'duck' }
+        const blockedLanes = new Set(
+          upcoming.filter((e) => e.kind === 'full-pillar' || e.kind === 'low-barrier' || e.kind === 'high-gate').map((e) => e.laneIdx),
+        )
+        if (!blockedLanes.has(0)) return steerTo(0)
+        if (!blockedLanes.has(-1)) return steerTo(-1)
+        if (!blockedLanes.has(1)) return steerTo(1)
+        return steerTo(ls.laneIdx <= 0 ? 1 : -1)
+      }
+      const target = upcoming.find((e) => e.kind === 'ramp' || e.kind === 'boost' || e.kind === 'coin')
+      if (target) return steerTo(target.laneIdx)
+      return steerTo(0)
+    }
+
+    case 'fruit-slice': {
+      const st = state as FruitState
+      const fruits = st.lanes[lane].items.filter((it) => !it.sliced && it.kind !== 'bomb' && it.v > 0.15)
+      if (fruits.length > 0) {
+        // Pick highest/most reachable fruit and swipe across it with the nearest wrist
+        const target = fruits.sort((a, b) => b.v - a.v)[0]
+        const pt = fromLocal(cal, target.u, target.v)
+        const swingOffset = Math.sin(tSec * 14) * 38
+        const joint = target.u >= 0 ? 'rWrist' : 'lWrist'
+        return { action: 'relaxed', override: { [joint]: { x: pt.x + swingOffset, y: pt.y } } }
+      }
+      return { action: 'relaxed' }
     }
   }
 }

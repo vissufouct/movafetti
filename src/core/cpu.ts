@@ -3,10 +3,8 @@ import { TrackFilter } from './filter'
 import type { Difficulty, GameId, JointName, PlayerFrame, Vec } from './types'
 import { buildSyntheticPose, SYNTH_H, SYNTH_W, type SyntheticAction } from '../providers/synthetic'
 import type { BrawlState } from '../games/avatar-brawl'
-import type { CopycatState } from '../games/pose-copycat'
 import type { VolleyState } from '../games/puppet-volley'
 import { courtToDisplay } from '../games/puppet-volley'
-import { WALL_POSES } from '../games/pose-wall'
 import type { LavaState } from '../games/lava-circle'
 
 /**
@@ -94,14 +92,6 @@ export class SoloCpuPartner {
           override = { [joint]: target }
         }
       }
-    } else if (gameId === 'pose-copycat' && state) {
-      const st = state as CopycatState
-      if (st.leader === 'P2' && st.phase === 'leader-hold') {
-        descriptor = WALL_POSES[st.turn % WALL_POSES.length].desc
-      } else if (st.follower === 'P2' && st.phase === 'follower-copy' && st.lockedTarget) {
-        // Copy P1's pose on Standard/Expert, slightly relaxed on Easy
-        descriptor = difficulty === 'easy' && phase > 3 ? undefined : st.lockedTarget
-      }
     } else if (gameId === 'lava-circle' && state) {
       const st = state as LavaState
       if (st.phase === 'warn' || st.phase === 'erupt') {
@@ -113,6 +103,11 @@ export class SoloCpuPartner {
       // CPU jumps periodically depending on difficulty
       const period = difficulty === 'easy' ? 950 : difficulty === 'expert' ? 420 : 620
       action = (t % period) < period * 0.45 ? 'jump' : 'relaxed'
+    } else if (gameId === 'cyber-hoverboard') {
+      const cyc = Math.floor(t / 1300) % 4
+      action = cyc === 0 ? 'step-left' : cyc === 1 ? 'jump' : cyc === 2 ? 'step-right' : 'duck'
+    } else if (gameId === 'fruit-slice') {
+      action = Math.floor(t / 450) % 2 === 0 ? 'wide' : 'overhead'
     }
 
     const pose = buildSyntheticPose('P2', { action, descriptor, override, scale: 1, confidence: 0.95 })!

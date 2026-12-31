@@ -45,9 +45,13 @@ export function createCircuit(
 ): CircuitState {
   const pool = selectedGames.length > 0 ? [...selectedGames] : [...GAME_ORDER]
   const minMins = minCircuitMinutes(pool.length)
-  const mins = Math.max(minMins, Math.min(30, totalDurationMin))
+  const requestedMins = Math.max(minMins, Math.min(30, totalDurationMin))
   const games = shuffleGames ? shuffle(pool, makeRng(seed ?? newSeed())) : pool
-  const perGameMs = Math.max(CIRCUIT_MIN_PER_GAME_S * 1000, Math.round((mins * 60_000) / games.length))
+  // Give every game the exact same clean duration, rounding UP to 5-second increments (min 30 s)
+  const rawPerGameS = (requestedMins * 60) / games.length
+  const perGameS = Math.max(CIRCUIT_MIN_PER_GAME_S, Math.ceil(rawPerGameS / 5) * 5)
+  const perGameMs = perGameS * 1000
+  const mins = Math.ceil((perGameS * games.length) / 60)
   return {
     active: true,
     lockedDifficulty: difficulty,

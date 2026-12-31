@@ -313,7 +313,6 @@ export class AudioEngine {
     > = {
       'pose-wall': { bpm: 118, bass: [130.8, 130.8, 155.6, 174.6], lead: [261.6, 311.1, 392, 523.3, 392, 311.1, 349.2, 392], wave: 'triangle', kick: [0, 4], hat: true },
       'laser-dodge': { bpm: 132, bass: [82.4, 82.4, 98, 110], lead: [329.6, 0, 392, 329.6, 493.9, 0, 440, 392], wave: 'sawtooth', kick: [0, 2, 4, 6], hat: true },
-      'pose-copycat': { bpm: 108, bass: [174.6, 130.8, 146.8, 130.8], lead: [349.2, 440, 523.3, 440, 587.3, 523.3, 440, 392], wave: 'sine', kick: [0, 4], hat: false },
       'puppet-volley': { bpm: 122, bass: [196, 146.8, 164.8, 146.8], lead: [392, 493.9, 587.3, 493.9, 659.3, 587.3, 493.9, 440], wave: 'triangle', kick: [0, 4], hat: true },
       'avatar-brawl': { bpm: 140, bass: [110, 110, 130.8, 98], lead: [440, 493.9, 523.3, 659.3, 587.3, 523.3, 493.9, 392], wave: 'square', kick: [0, 2, 4, 6], hat: true },
       'lava-circle': { bpm: 134, bass: [82.4, 87.3, 82.4, 110], lead: [329.6, 349.2, 440, 349.2, 329.6, 293.7, 329.6, 0], wave: 'sawtooth', kick: [0, 2, 4, 5], hat: true },
@@ -322,6 +321,8 @@ export class AudioEngine {
       'sky-juggle': { bpm: 112, bass: [146.8, 185, 220, 185], lead: [587.3, 740, 880, 740, 659.3, 587.3, 493.9, 587.3], wave: 'sine', kick: [0, 4], hat: false },
       'pose-memory': { bpm: 104, bass: [110, 130.8, 146.8, 130.8], lead: [440, 0, 523.3, 0, 587.3, 523.3, 440, 0], wave: 'sine', kick: [0, 4], hat: false },
       'jump-tug': { bpm: 146, bass: [98, 98, 116.5, 130.8], lead: [392, 466.2, 523.3, 587.3, 523.3, 466.2, 392, 587.3], wave: 'square', kick: [0, 2, 4, 6], hat: true },
+      'cyber-hoverboard': { bpm: 132, bass: [87.3, 110, 130.8, 146.8], lead: [523.3, 659.3, 784, 659.3, 587.3, 659.3, 523.3, 440], wave: 'sawtooth', kick: [0, 2, 4, 6], hat: true },
+      'fruit-slice': { bpm: 138, bass: [146.8, 146.8, 174.6, 196], lead: [587.3, 659.3, 784, 880, 784, 659.3, 587.3, 523.3], wave: 'triangle', kick: [0, 2, 4, 6], hat: true },
     }
 
     const theme = themes[gameId]

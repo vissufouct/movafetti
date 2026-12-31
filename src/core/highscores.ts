@@ -9,7 +9,7 @@ export function isLowerScoreBetter(gameId: GameId): boolean {
 
 /** Games that inherently require an opponent (fight, volley, tug-of-war, copycat). */
 export function requiresOpponent(gameId: GameId): boolean {
-  return gameId === 'avatar-brawl' || gameId === 'puppet-volley' || gameId === 'jump-tug' || gameId === 'pose-copycat'
+  return gameId === 'avatar-brawl' || gameId === 'puppet-volley' || gameId === 'jump-tug'
 }
 
 /**

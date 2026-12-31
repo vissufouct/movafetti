@@ -34,7 +34,9 @@ export function toDisplayPose(raw: RawPose, width: number, height: number): Disp
     }
     const vis = lm.visibility ?? 1
     const pres = lm.presence ?? 1
-    out[name] = { x: (1 - lm.x) * width, y: lm.y * height, confidence: Math.min(vis, pres) }
+    // MediaPipe's `presence` drops prematurely at far distances (3-5 m) even when `visibility`
+    // and (x, y) coordinates are accurate; only reject if presence is near zero (< 0.15).
+    out[name] = { x: (1 - lm.x) * width, y: lm.y * height, confidence: pres < 0.15 ? 0 : vis }
   }
   return out
 }

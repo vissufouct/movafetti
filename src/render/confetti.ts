@@ -36,7 +36,7 @@ type FloatingEmoji = {
   maxLife: number
 }
 
-const COLORS = ['#22e5ff', '#ff8a1f', '#ffd84d', '#f472b6', '#34d399', '#a855f7', '#ffffff']
+const COLORS = ['#22e5ff', '#84ff00', '#ffd84d', '#f472b6', '#34d399', '#a855f7', '#ffffff']
 const POSITIVE_EMOJIS = ['🎉', '🏆', '🔥', '⭐', '🙌', '💥', '✨', '🥳', '💪', '👏']
 
 /**

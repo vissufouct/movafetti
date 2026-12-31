@@ -61,14 +61,16 @@ export class MediaPipePoseProvider implements PoseProvider {
       const numPoses = this.cfg.mode === 'split-crop' ? 1 : 2
 
       // Try GPU first, fall back to CPU cleanly if WebGL delegate fails.
+      // 0.30 detection/presence lets BlazePose detect players even at 3.5-5 m far distance;
+      // LaneTracker filters out any spurious low-joint phantom detections downstream.
       try {
         this.landmarker = await PoseLandmarker.createFromOptions(vision, {
           baseOptions: { modelAssetPath: modelPath, delegate: 'GPU' },
           runningMode: 'VIDEO',
           numPoses,
-          minPoseDetectionConfidence: 0.5,
-          minPosePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
+          minPoseDetectionConfidence: 0.3,
+          minPosePresenceConfidence: 0.3,
+          minTrackingConfidence: 0.35,
           outputSegmentationMasks: false,
         })
       } catch {
@@ -76,9 +78,9 @@ export class MediaPipePoseProvider implements PoseProvider {
           baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
           runningMode: 'VIDEO',
           numPoses,
-          minPoseDetectionConfidence: 0.5,
-          minPosePresenceConfidence: 0.5,
-          minTrackingConfidence: 0.5,
+          minPoseDetectionConfidence: 0.3,
+          minPosePresenceConfidence: 0.3,
+          minTrackingConfidence: 0.35,
           outputSegmentationMasks: false,
         })
       }
@@ -139,15 +141,15 @@ export class MediaPipePoseProvider implements PoseProvider {
           poses.push(rRight.landmarks[0].map((lm) => ({ ...lm, x: 0.5 + lm.x * 0.5 })))
         }
       } else if (this.dynamicRoi && this.cropCanvas && this.cropCtx) {
-        // Dynamic Player ROI Crop: zoom inference onto the active player bounding box
+        // Dynamic Player ROI Crop: use FIXED 640x480 canvas dimensions so MediaPipe VIDEO
+        // temporal tracker never resets due to frame-to-frame canvas resizing.
         const roi = this.dynamicRoi
         const sx = Math.max(0, Math.min(w - 64, Math.round(roi.x * w)))
         const sy = Math.max(0, Math.min(h - 64, Math.round(roi.y * h)))
         const sw = Math.max(64, Math.min(w - sx, Math.round(roi.w * w)))
         const sh = Math.max(64, Math.min(h - sy, Math.round(roi.h * h)))
-        const scale = Math.min(1, 640 / Math.max(sw, sh))
-        const cw = Math.max(160, Math.round(sw * scale))
-        const ch = Math.max(120, Math.round(sh * scale))
+        const cw = 640
+        const ch = 480
         if (this.cropCanvas.width !== cw || this.cropCanvas.height !== ch) {
           this.cropCanvas.width = cw
           this.cropCanvas.height = ch
@@ -175,6 +177,7 @@ export class MediaPipePoseProvider implements PoseProvider {
         poses = res.landmarks
         this._lastWorldPoses = res.worldLandmarks ?? []
       } else {
+        // Pass native video frame directly to WebGL GPU delegate (preserves full far-range detail with zero 2D canvas copy)
         const res = this.landmarker.detectForVideo(video, ts)
         poses = res.landmarks
         this._lastWorldPoses = res.worldLandmarks ?? []

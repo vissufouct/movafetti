@@ -437,6 +437,156 @@ export function computeCalibration(
 }
 
 /**
+ * Instant zero-friction Auto-Calibration from a single live frame (or safe proportional defaults
+ * when no frame has arrived yet). Refined automatically during play by `adaptCalibrationDepth`.
+ */
+export function makeAutoCalibration(
+  lane: Lane,
+  frameW: number,
+  frameH: number,
+  pf: PlayerFrame | null,
+  soloPure = false,
+  smallRoom = true,
+): Calibration {
+  const defaultHipX = soloPure ? frameW * 0.5 : lane === 'P1' ? frameW * 0.25 : frameW * 0.75
+  let hipX = defaultHipX
+  let hipY = frameH * 0.56
+  let H = Math.max(180, frameH * 0.56)
+  let F = frameH * 0.89
+
+  if (pf && pf.valid && pf.j.lHip.ok && pf.j.rHip.ok) {
+    const hm = mid(pf.j.lHip, pf.j.rHip)
+    hipX = hm.x
+    hipY = hm.y
+    const hasSh = pf.j.lShoulder.ok && pf.j.rShoulder.ok
+    const hasAnkles = pf.j.lAnkle.ok && pf.j.rAnkle.ok
+    if (!smallRoom && pf.j.nose.ok && hasAnkles) {
+      const ankleY = (pf.j.lAnkle.y + pf.j.rAnkle.y) / 2
+      H = Math.max(140, Math.min(frameH * 0.92, ankleY - pf.j.nose.y))
+      F = ankleY
+    } else if (hasSh) {
+      const sm = mid(pf.j.lShoulder, pf.j.rShoulder)
+      const torsoPx = dist(sm, hm)
+      if (torsoPx > 35) {
+        H = Math.max(140, Math.min(frameH * 0.92, torsoPx / STANDARD_PROPORTIONS.torso))
+      }
+      F = hipY + H * (STANDARD_PROPORTIONS.thigh + STANDARD_PROPORTIONS.shin)
+    }
+  }
+
+  const W = H * STANDARD_PROPORTIONS.W
+  const hipWidth = H * STANDARD_PROPORTIONS.hipWidth
+  const limbs = {
+    upperArm: H * STANDARD_PROPORTIONS.upperArm,
+    forearm: H * STANDARD_PROPORTIONS.forearm,
+    thigh: H * STANDARD_PROPORTIONS.thigh,
+    shin: H * STANDARD_PROPORTIONS.shin,
+    torso: H * STANDARD_PROPORTIONS.torso,
+    neck: H * STANDARD_PROPORTIONS.neck,
+  }
+
+  const halfW = W / 2
+  const halfHip = hipWidth / 2
+  const shY = hipY - limbs.torso
+  const medPose: Record<JointName, PJoint> = {
+    nose: { x: hipX, y: shY - limbs.neck, ok: true },
+    lShoulder: { x: hipX - halfW, y: shY, ok: true },
+    rShoulder: { x: hipX + halfW, y: shY, ok: true },
+    lElbow: { x: hipX - halfW - 6, y: shY + limbs.upperArm, ok: true },
+    rElbow: { x: hipX + halfW + 6, y: shY + limbs.upperArm, ok: true },
+    lWrist: { x: hipX - halfW - 10, y: shY + limbs.upperArm + limbs.forearm, ok: true },
+    rWrist: { x: hipX + halfW + 10, y: shY + limbs.upperArm + limbs.forearm, ok: true },
+    lHip: { x: hipX - halfHip, y: hipY, ok: true },
+    rHip: { x: hipX + halfHip, y: hipY, ok: true },
+    lKnee: { x: hipX - halfHip, y: hipY + limbs.thigh, ok: true },
+    rKnee: { x: hipX + halfHip, y: hipY + limbs.thigh, ok: true },
+    lAnkle: { x: hipX - halfHip, y: F, ok: true },
+    rAnkle: { x: hipX + halfHip, y: F, ok: true },
+  }
+
+  return {
+    lane,
+    frameW,
+    frameH,
+    neutralHipX: hipX,
+    neutralHipY: hipY,
+    F,
+    H,
+    W,
+    hipWidth,
+    limbs,
+    envelope: { uMin: -0.58, uMax: 0.58, vMin: 0, vMax: 1.18 },
+    reduced: smallRoom,
+    neutralDesc: describe(medPose, 0.02 * H).desc,
+  }
+}
+
+/**
+ * Compensates smoothly when a player drifts forward (closer to camera -> larger apparent H)
+ * or backward (farther -> smaller apparent H) during frantic gameplay.
+ * Only adapts while upright & grounded (ignoring jumps, crouches, and wide leans) so hitboxes
+ * and jump/duck thresholds stay accurate without false triggers.
+ */
+export function adaptCalibrationDepth(
+  cal: Calibration,
+  pf: PlayerFrame | null,
+  dtS: number,
+  anchorH = cal.H,
+): Calibration {
+  if (!pf || !pf.valid || dtS <= 0) return cal
+  const { lShoulder, rShoulder, lHip, rHip, nose } = pf.j
+  if (!lShoulder.ok || !rShoulder.ok || !lHip.ok || !rHip.ok) return cal
+
+  const sm = mid(lShoulder, rShoulder)
+  const hm = mid(lHip, rHip)
+  // Ignore when leaning heavily, crouching deeply, or mid-jump
+  const dx = Math.abs(sm.x - hm.x)
+  const dy = hm.y - sm.y
+  if (dy < 40 || dx > dy * 0.25) return cal
+  if (nose.ok && nose.y >= sm.y) return cal
+  const torsoPx = dist(sm, hm)
+  // Skip during active deep squats (legs compressed) or jumps (ankles lifted well off floor)
+  if (pf.j.lAnkle.ok && pf.j.rAnkle.ok) {
+    const ankleY = (pf.j.lAnkle.y + pf.j.rAnkle.y) / 2
+    if (ankleY < cal.F - 0.16 * cal.H) return cal
+    if ((ankleY - hm.y) / Math.max(1, torsoPx) < 1.1) return cal
+  } else {
+    const hipDelta = (cal.neutralHipY - hm.y) / cal.H
+    if (Math.abs(hipDelta) > 0.22) return cal
+  }
+
+  const estH = torsoPx / STANDARD_PROPORTIONS.torso
+  const clampedTargetH = Math.max(anchorH * 0.6, Math.min(anchorH * 1.45, estH))
+  const alpha = Math.min(0.18, dtS * 1.35)
+  const nextH = cal.H + (clampedTargetH - cal.H) * alpha
+  const nextHipY = cal.neutralHipY + (hm.y - cal.neutralHipY) * alpha
+  if (Math.abs(nextH - cal.H) < 0.25 && Math.abs(nextHipY - cal.neutralHipY) < 0.25) return cal
+
+  const scale = nextH / cal.H
+  const nextF =
+    pf.j.lAnkle.ok && pf.j.rAnkle.ok
+      ? cal.F + ((pf.j.lAnkle.y + pf.j.rAnkle.y) / 2 - cal.F) * alpha
+      : nextHipY + nextH * (STANDARD_PROPORTIONS.thigh + STANDARD_PROPORTIONS.shin)
+
+  return {
+    ...cal,
+    H: nextH,
+    W: cal.W * scale,
+    hipWidth: cal.hipWidth * scale,
+    neutralHipY: nextHipY,
+    F: nextF,
+    limbs: {
+      upperArm: cal.limbs.upperArm * scale,
+      forearm: cal.limbs.forearm * scale,
+      thigh: cal.limbs.thigh * scale,
+      shin: cal.limbs.shin * scale,
+      torso: cal.limbs.torso * scale,
+      neck: cal.limbs.neck * scale,
+    },
+  }
+}
+
+/**
  * Readiness drift monitor: standing height deviating more than 15% from H
  * for 2 s means the calibration no longer fits (e.g. a different player).
  */

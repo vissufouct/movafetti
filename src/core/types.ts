@@ -81,7 +81,6 @@ export type GameId =
   | 'pose-wall'
   | 'laser-dodge'
   | 'rhythm-strike'
-  | 'pose-copycat'
   | 'puppet-volley'
   | 'avatar-brawl'
   | 'lava-circle'
@@ -90,14 +89,17 @@ export type GameId =
   | 'sky-juggle'
   | 'pose-memory'
   | 'jump-tug'
+  | 'cyber-hoverboard'
+  | 'fruit-slice'
 
-/** All 12 playable games. */
+/** All 13 playable games. */
 export const GAME_ORDER: readonly GameId[] = [
-  'pose-wall', 'laser-dodge', 'rhythm-strike', 'pose-copycat', 'puppet-volley',
+  'pose-wall', 'laser-dodge', 'rhythm-strike', 'puppet-volley',
   'avatar-brawl', 'lava-circle', 'punch-lines', 'bug-smash', 'sky-juggle', 'pose-memory', 'jump-tug',
+  'cyber-hoverboard', 'fruit-slice',
 ]
 
 /** Default 5-game classic circuit subset. */
 export const CIRCUIT_ORDER: readonly GameId[] = [
-  'pose-wall', 'laser-dodge', 'rhythm-strike', 'pose-copycat', 'puppet-volley',
+  'pose-wall', 'laser-dodge', 'rhythm-strike', 'puppet-volley', 'avatar-brawl',
 ]

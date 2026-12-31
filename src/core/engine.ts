@@ -50,6 +50,8 @@ export class MatchEngine<State, Config, Event> {
 
   private accumulator = 0
   private pendingFrames: FrameInput[] = []
+  private lastFreshFrame: FrameInput | null = null
+  private lastFreshAtMs = -Infinity
   private lastCaptureMs = -Infinity
   private eventsLog: Event[] = []
   private seenEventKeys = new Set<string>()
@@ -91,6 +93,8 @@ export class MatchEngine<State, Config, Event> {
     this.pausedElapsedMs = 0
     this.recoveryGoodMs = 0
     this.pendingFrames = []
+    this.lastFreshFrame = null
+    this.lastFreshAtMs = -Infinity
     this.accumulator = 0
   }
 
@@ -159,6 +163,14 @@ export class MatchEngine<State, Config, Event> {
       const batch: FrameInput[] = []
       while (this.pendingFrames.length > 0 && this.pendingFrames[0].t <= nextTime) {
         batch.push(this.pendingFrames.shift()!)
+      }
+      // Carry forward the latest fresh camera frame (<= 100 ms) on intermediate 60 Hz ticks
+      // between 20-30 FPS camera samples so holds, swats, slashes, and collisions never drop on empty ticks.
+      if (batch.length > 0) {
+        this.lastFreshFrame = batch[batch.length - 1]
+        this.lastFreshAtMs = nextTime
+      } else if (this.lastFreshFrame && nextTime - this.lastFreshAtMs <= 100) {
+        batch.push({ ...this.lastFreshFrame, t: nextTime })
       }
       const out = this.game.tick(this.state, { frames: batch }, nextTime, this.stepMs)
       this.state = out.state

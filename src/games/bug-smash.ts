@@ -246,7 +246,7 @@ export const bugSmashGame: Game<BugState, GameInput, BugConfig, BugEvent> = {
       // Check swatting / stomping
       if (pf && pf.valid) {
         for (const limb of hitLimbs) {
-          const pt = pf.j[limb]
+          const pt = pf.j[limb].ok ? pf.j[limb] : pf.display[limb]
           if (!pt.ok || !laneOk(pt.x)) continue
           if (timeMs < (ls.limbCooldownUntil[limb] ?? -Infinity)) continue
           // Prefer bugs over butterflies if overlapping

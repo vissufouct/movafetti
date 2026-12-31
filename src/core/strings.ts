@@ -2,7 +2,7 @@ import type { GameId } from './types'
 
 export type GameMeta = {
   id: GameId
-  key: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10' | 'G11' | 'G12' | 'G13'
+  key: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10' | 'G11' | 'G12' | 'G13' | 'G14' | 'G15'
   title: string
   action: string
   finish: string
@@ -46,17 +46,6 @@ export const GAMES: Record<GameId, GameMeta> = {
     instruction: 'Hit each ring as it closes. Duck under the bars.',
     lowImpactNote: 'Replaces kicks with wrist targets and ducks with a two-hand low touch.',
     practicePrompt: 'Punch the practice ring as it closes.',
-  },
-  'pose-copycat': {
-    id: 'pose-copycat',
-    key: 'G4',
-    title: 'Pose Copycat',
-    action: 'Invent and reproduce a pose',
-    finish: 'Three attempts each',
-    intensity: 'Light',
-    instruction: 'Make a pose. Your partner has four seconds to copy it.',
-    lowImpactNote: 'Grades arms and torso only, keeping both feet grounded.',
-    practicePrompt: 'Strike a pose with two limbs away from neutral and hold.',
   },
   'puppet-volley': {
     id: 'puppet-volley',
@@ -145,6 +134,28 @@ export const GAMES: Record<GameId, GameMeta> = {
     instruction: 'Jump rapidly to push the top rope flag into your opponent’s field!',
     lowImpactNote: 'Alternating overhead arm pumps replace two-foot jumps.',
     practicePrompt: 'Do a quick jump (or arm pump in Low Impact).',
+  },
+  'cyber-hoverboard': {
+    id: 'cyber-hoverboard',
+    key: 'G14',
+    title: 'Cyber Hoverboard',
+    action: 'Keep feet planted — lean left/right, jump hurdles & hit ramps!',
+    finish: '60 s sprint or 3 hearts',
+    intensity: 'Moderate',
+    instruction: 'Stand in one spot! Lean left or right to steer lanes, jump full-track hurdles, duck gates, and ride golden ramps!',
+    lowImpactNote: 'Raise both hands to ollie over barriers.',
+    practicePrompt: 'Stand in place and lean your upper body left or right.',
+  },
+  'fruit-slice': {
+    id: 'fruit-slice',
+    key: 'G15',
+    title: 'Fruit Slice',
+    action: 'Swipe fast with both hands to slice flying fruit — avoid bombs!',
+    finish: '45 s slice blitz',
+    intensity: 'Moderate',
+    instruction: 'Swipe your hands like neon katanas to slice flying fruit into halves and rack up combos, but never slice a bomb!',
+    lowImpactNote: 'Gentle hand sweeps slice fruit with no speed threshold.',
+    practicePrompt: 'Swipe either hand across the screen.',
   },
 }
 

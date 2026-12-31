@@ -14,13 +14,16 @@ import { TrackFilter } from '../core/filter'
 import { toDisplayPose } from '../core/landmarks'
 import { LaneTracker } from '../core/lanes'
 import { inferLowerBody, type LowerBodyState } from '../core/lower-body-infer'
+import { ReadinessController } from '../core/readiness'
 import { AR_POSE_OPTS, ARM_IDS, describe, SEGMENT_IDS, similarity, type Descriptor, type SegmentId, type SimilarityResult } from '../core/similarity'
+import { GAMES } from '../core/strings'
 import { containRect, toScreen } from '../core/transform'
-import { JOINTS, LANES, type FrameInput, type JointName, type Lane } from '../core/types'
+import { GAME_ORDER, JOINTS, LANES, type FrameInput, type JointName, type Lane } from '../core/types'
+import { DEFAULT_VR_SWIPE_CONFIG, VrSwipeDetector, type VrNavUpdate, type VrSwipeConfig, type VrSwipeDir } from '../core/vr-nav'
 import { WALL_POSES } from '../games/pose-wall'
 import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
 import { MediaPipePoseProvider } from '../providers/mediapipe'
-import { drawCalibrationOverlay } from '../render/canvas'
+import { drawCalibrationOverlay, drawVrHandArrows, drawVrSwitchSilhouette } from '../render/canvas'
 
 type SpaceSample = {
   id: number
@@ -62,7 +65,7 @@ const PROMPT_TEXT: Record<Exclude<CalPrompt, null>, string> = {
 const UPPER_BODY_SEGMENTS: readonly SegmentId[] = ['torso', ...ARM_IDS]
 
 const P1_COLOR = '#22e5ff'
-const P2_COLOR = '#ff8a1f'
+const P2_COLOR = '#84ff00'
 const GOLD = '#ffd84d'
 const RED = '#ff3355'
 const GREEN = '#34d399'
@@ -106,6 +109,51 @@ const ROUTINE_STEPS: readonly RoutineStepDef[] = [
   { id: 'high-reach', title: 'HANDS HIGH', cue: 'Reach both hands overhead', voice: 'Reach both hands high!' },
   { id: 'wide-arms', title: 'ARMS WIDE', cue: 'Stretch both arms out wide', voice: 'Spread arms wide!' },
   { id: 'punch', title: 'FAST PUNCH', cue: 'Throw a quick punch!', voice: 'Throw a fast punch!' },
+]
+
+type VrRoutineStepId =
+  | 'arrow-right-1'
+  | 'arrow-left-1'
+  | 'arrow-right-2'
+  | 'hand-up-enter'
+  | 'idle-no-false'
+
+type VrRoutineStepDef = {
+  id: VrRoutineStepId
+  title: string
+  cue: string
+  voice: string
+  expect: 'next' | 'prev' | 'hand-up' | 'idle'
+  durationMs: number
+}
+
+type VrRoutineResult = {
+  id: VrRoutineStepId
+  title: string
+  expect: VrRoutineStepDef['expect']
+  passed: boolean
+  elapsedMs: number
+  peakZoneProgress: number
+  falseTriggers: number
+  note: string
+}
+
+type VrSwipeEventLog = {
+  atMs: number
+  dir: VrSwipeDir | 'hand-up'
+  lane: Lane
+  clutchHand: 'left' | 'right' | null
+  leftElbowDrop: number
+  rightElbowDrop: number
+  cardAfter: string
+}
+
+const VR_ROUTINE_STEPS: readonly VrRoutineStepDef[] = [
+  { id: 'arrow-right-1', title: 'CHEST ELBOW → SLIDE LEFT ▶ NEXT', cue: 'Lift either elbow to chest, then slide hand LEFT to complete', voice: 'Elbow to chest, then slide left for next game!', expect: 'next', durationMs: 7000 },
+  { id: 'arrow-left-1', title: 'CHEST ELBOW → SLIDE RIGHT ◀ PREV', cue: 'Drop elbow to re-arm, lift to chest, then slide hand RIGHT', voice: 'Drop elbow, lift to chest, and slide right for previous!', expect: 'prev', durationMs: 7000 },
+  { id: 'arrow-right-2', title: 'OTHER HAND → SLIDE LEFT ▶ NEXT', cue: 'Use your other hand: elbow to chest, then slide LEFT', voice: 'Try your other hand! Elbow to chest, slide left!', expect: 'next', durationMs: 7000 },
+  { id: 'hand-up-enter', title: 'RAISE HAND HIGH → ENTER', cue: 'Raise hand ALL THE WAY overhead (must not switch)', voice: 'Raise your hand high overhead to enter!', expect: 'hand-up', durationMs: 7000 },
+  { id: 'idle-no-false', title: 'ELBOWS DOWN · NO FALSE SWITCH', cue: 'Keep elbows down at your sides for 3.5 s', voice: 'Keep elbows down for three seconds.', expect: 'idle', durationMs: 3600 },
 ]
 
 /**
@@ -199,6 +247,27 @@ export class CameraSpaceLab {
   private routineStepPeakReachCm = 0
   private routineDownloaded = false
   private routineSummaryEl: HTMLElement
+  private vrTuneEl: HTMLElement
+  private telemetryEl: HTMLElement
+
+  // VR Browse Test & Train Mode state
+  private vrMode = false
+  private vrDetector = new VrSwipeDetector()
+  private vrReadiness = new ReadinessController()
+  private vrConfig: VrSwipeConfig = { ...DEFAULT_VR_SWIPE_CONFIG }
+  private vrCardIdx = 0
+  private vrLastUpdate: VrNavUpdate | null = null
+  private vrHandProgress: Record<Lane, number> = { P1: 0, P2: 0 }
+  private vrFlash: { label: string; color: string; dir: 'prev' | 'next' | 'enter'; untilMs: number } | null = null
+  private vrEvents: VrSwipeEventLog[] = []
+  private vrRoutineStage: 'idle' | 'running' | 'flash' | 'summary' = 'idle'
+  private vrRoutineIdx = 0
+  private vrRoutineElapsedMs = 0
+  private vrRoutineResults: VrRoutineResult[] = []
+  private vrRoutineLastFlash: VrRoutineResult | null = null
+  private vrStepPeakProgress = 0
+  private vrStepFalseTriggers = 0
+  private vrDownloaded = false
 
   private samples: SpaceSample[] = []
   private sampleSeq = 0
@@ -234,6 +303,13 @@ export class CameraSpaceLab {
     this.panelEl = document.createElement('aside')
     this.panelEl.className = 'camlab-panel'
     this.panelEl.setAttribute('data-testid', 'camera-lab')
+    this.vrTuneEl = document.createElement('div')
+    this.vrTuneEl.hidden = true
+    this.telemetryEl = document.createElement('div')
+    this.telemetryEl.style.display = 'flex'
+    this.telemetryEl.style.flexDirection = 'column'
+    this.telemetryEl.style.gap = '10px'
+    this.panelEl.append(this.vrTuneEl, this.telemetryEl)
 
     this.root.append(stageWrap, this.topEl, this.calBannerEl, this.routineSummaryEl, this.panelEl)
     this.renderControls()
@@ -420,6 +496,9 @@ export class CameraSpaceLab {
   private startCalibration() {
     if (!this.camera.isActive) return
     this.audio.ensure()
+    this.vrMode = false
+    this.vrRoutineStage = 'idle'
+    this.renderVrTunePanel()
     this.calibrators = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
     this.calibrations = {}
     this.adaptedCalibrations = {}
@@ -447,6 +526,9 @@ export class CameraSpaceLab {
     this.testMode = on
     if (on) {
       this.calibrating = false
+      this.vrMode = false
+      this.vrRoutineStage = 'idle'
+      this.renderVrTunePanel()
       this.stopTestRoutine(false)
       this.testHoldMs = { P1: 0, P2: 0 }
       this.testHistory = []
@@ -461,6 +543,9 @@ export class CameraSpaceLab {
     this.audio.ensure()
     this.calibrating = false
     this.testMode = false
+    this.vrMode = false
+    this.vrRoutineStage = 'idle'
+    this.renderVrTunePanel()
     this.routineStage = 'running'
     this.routineIdx = 0
     this.routineElapsedMs = 0
@@ -607,6 +692,23 @@ export class CameraSpaceLab {
   }
 
   private updateRoutineSummaryBar() {
+    if (this.vrMode && this.vrRoutineStage === 'summary') {
+      this.routineSummaryEl.hidden = false
+      this.routineSummaryEl.innerHTML = `
+        <span style="font-weight:800;font-size:14px;color:#e9d5ff;margin-right:4px;">
+          VR Browse Training Complete — download JSON log to tune & train swipe thresholds?
+        </span>
+        <button class="btn btn-primary" style="background:${GREEN};color:#020617;border-color:${GREEN};" data-lab-download-vr-json>
+          ${this.vrDownloaded ? '✓ Downloaded VR Log (Save Again)' : '⬇ Download VR Log (JSON)'}
+        </button>
+        <button class="btn" style="border-color:${VIOLET};color:${VIOLET};" data-lab-rerun-vr>🔁 Run VR Routine Again</button>
+        <button class="btn" data-lab-close-vr-summary>Close</button>
+      `
+      this.routineSummaryEl.querySelector('[data-lab-download-vr-json]')?.addEventListener('click', () => this.downloadVrLogJson())
+      this.routineSummaryEl.querySelector('[data-lab-rerun-vr]')?.addEventListener('click', () => this.startVrRoutine())
+      this.routineSummaryEl.querySelector('[data-lab-close-vr-summary]')?.addEventListener('click', () => this.stopVrRoutine())
+      return
+    }
     if (this.routineStage !== 'summary') {
       this.routineSummaryEl.hidden = true
       this.routineSummaryEl.innerHTML = ''
@@ -626,6 +728,315 @@ export class CameraSpaceLab {
     this.routineSummaryEl.querySelector('[data-lab-download-json]')?.addEventListener('click', () => this.downloadRoutineLogJson())
     this.routineSummaryEl.querySelector('[data-lab-rerun]')?.addEventListener('click', () => this.startTestRoutine())
     this.routineSummaryEl.querySelector('[data-lab-close-summary]')?.addEventListener('click', () => this.stopTestRoutine())
+  }
+
+  private enterVrMode(on: boolean) {
+    if (on && !this.camera.isActive) return
+    this.vrMode = on
+    if (on) {
+      this.calibrating = false
+      this.testMode = false
+      this.routineStage = 'idle'
+      this.vrRoutineStage = 'idle'
+      this.vrDetector.reset()
+      this.vrDetector.setConfig(this.vrConfig)
+      this.vrReadiness.reset()
+      this.vrFlash = null
+      this.vrHandProgress = { P1: 0, P2: 0 }
+      this.audio.ensure()
+      this.audio.speak('VR Browse Lab ready. Swipe left or right, or raise hand to enter.')
+    } else {
+      this.vrRoutineStage = 'idle'
+      this.audio.stopSpeaking()
+    }
+    this.renderVrTunePanel()
+    this.updateCalBanner()
+    this.updateRoutineSummaryBar()
+    this.renderControls()
+    this.renderTelemetry()
+  }
+
+  private resetVrStepTrackers() {
+    this.vrStepPeakProgress = 0
+    this.vrStepFalseTriggers = 0
+  }
+
+  private startVrRoutine() {
+    if (!this.camera.isActive) return
+    if (!this.vrMode) this.enterVrMode(true)
+    this.audio.ensure()
+    this.vrDetector.reset()
+    this.vrReadiness.reset()
+    this.vrRoutineStage = 'running'
+    this.vrRoutineIdx = 0
+    this.vrRoutineElapsedMs = 0
+    this.vrRoutineResults = []
+    this.vrRoutineLastFlash = null
+    this.vrDownloaded = false
+    this.resetVrStepTrackers()
+    this.audio.playSfx('ready')
+    this.audio.speak(VR_ROUTINE_STEPS[0].voice)
+    this.updateRoutineSummaryBar()
+    this.renderControls()
+  }
+
+  private stopVrRoutine() {
+    this.vrRoutineStage = 'idle'
+    this.vrRoutineLastFlash = null
+    this.audio.stopSpeaking()
+    this.updateRoutineSummaryBar()
+    this.renderControls()
+  }
+
+  private buildVrLogPayload() {
+    const m = this.computeLiveMetrics()
+    const passedCount = this.vrRoutineResults.filter((r) => r.passed).length
+    return {
+      schemaVersion: 'movafetti-vr-browse-train-v1',
+      exportedAt: new Date().toISOString(),
+      vrSwipeConfig: { ...this.vrConfig },
+      cameraConfig: {
+        solo: this.solo,
+        smallRoom: this.smallRoom,
+        tallFrame: this.tallFrame,
+        modelVariant: this.modelVariant,
+        filterMode: this.filterMode,
+        inputMode: this.inputMode,
+        useAntiTeleport: this.useAntiTeleport,
+        streamResolution: `${this.frameW}x${this.frameH}`,
+        poseHz: m.poseHz,
+        inferenceMs: Number(m.inferenceMs.toFixed(1)),
+        estDistM: m.estDistM,
+        bodyFillPct: m.bodyFillPct,
+        jitterEmaPx: Number(this.jitterEmaPx.toFixed(2)),
+      },
+      liveEvents: this.vrEvents.slice(-60),
+      routineSummary: {
+        totalSteps: VR_ROUTINE_STEPS.length,
+        completedSteps: this.vrRoutineResults.length,
+        passedCount,
+        passRatePct: this.vrRoutineResults.length ? Math.round((passedCount / this.vrRoutineResults.length) * 100) : null,
+        steps: this.vrRoutineResults,
+      },
+    }
+  }
+
+  private downloadVrLogJson() {
+    const payload = this.buildVrLogPayload()
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `movafetti-vr-browse-train-${stamp}.json`
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 2000)
+    this.vrDownloaded = true
+    this.updateRoutineSummaryBar()
+  }
+
+  private renderVrTunePanel() {
+    if (!this.vrMode) {
+      this.vrTuneEl.hidden = true
+      this.vrTuneEl.innerHTML = ''
+      return
+    }
+    const c = this.vrConfig
+    this.vrTuneEl.hidden = false
+    this.vrTuneEl.innerHTML = `
+      <div class="camlab-card" style="border-color:${VIOLET};">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong style="color:#e9d5ff;">🥽 CHEST-ELBOW SWITCH TUNING</strong>
+          <button class="btn" style="min-height:24px;padding:1px 8px;font-size:11px;" data-vr-reset>Reset</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;font-size:11px;">
+          <label style="display:flex;flex-direction:column;gap:2px;">
+            <span>Engage Chest Drop (≤ ${c.engageMaxDrop.toFixed(2)}× shW)</span>
+            <input type="range" data-vr-cfg="engageMaxDrop" min="0.35" max="0.9" step="0.02" value="${c.engageMaxDrop}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;">
+            <span>Release Drop (≥ ${c.releaseDrop.toFixed(2)}× shW)</span>
+            <input type="range" data-vr-cfg="releaseDrop" min="0.65" max="1.2" step="0.02" value="${c.releaseDrop}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;">
+            <span>Slide Travel to Switch (${c.slideTravelBody.toFixed(2)}× shW)</span>
+            <input type="range" data-vr-cfg="slideTravelBody" min="0.3" max="1.2" step="0.05" value="${c.slideTravelBody}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;">
+            <span>Start Deadzone (${c.deadzoneBody.toFixed(2)}× shW)</span>
+            <input type="range" data-vr-cfg="deadzoneBody" min="0.04" max="0.3" step="0.02" value="${c.deadzoneBody}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:2px;">
+            <span>Release Grace (${c.releaseGraceMs} ms)</span>
+            <input type="range" data-vr-cfg="releaseGraceMs" min="80" max="450" step="20" value="${c.releaseGraceMs}" />
+          </label>
+        </div>
+      </div>
+    `
+    this.vrTuneEl.querySelector('[data-vr-reset]')?.addEventListener('click', () => {
+      this.vrConfig = { ...DEFAULT_VR_SWIPE_CONFIG }
+      this.vrDetector.setConfig(this.vrConfig)
+      this.renderVrTunePanel()
+    })
+    this.vrTuneEl.querySelectorAll<HTMLInputElement>('[data-vr-cfg]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.vrCfg as keyof VrSwipeConfig
+        this.vrConfig[key] = Number(inp.value)
+        this.vrDetector.setConfig(this.vrConfig)
+        const span = inp.parentElement?.querySelector('span')
+        if (span) {
+          if (key === 'engageMaxDrop') span.textContent = `Engage Chest Drop (≤ ${this.vrConfig.engageMaxDrop.toFixed(2)}× shW)`
+          else if (key === 'releaseDrop') span.textContent = `Release Drop (≥ ${this.vrConfig.releaseDrop.toFixed(2)}× shW)`
+          else if (key === 'slideTravelBody') span.textContent = `Slide Travel to Switch (${this.vrConfig.slideTravelBody.toFixed(2)}× shW)`
+          else if (key === 'deadzoneBody') span.textContent = `Start Deadzone (${this.vrConfig.deadzoneBody.toFixed(2)}× shW)`
+          else if (key === 'releaseGraceMs') span.textContent = `Release Grace (${this.vrConfig.releaseGraceMs} ms)`
+        }
+      })
+    })
+  }
+
+  private stepVrMode(now: number, dtMs: number) {
+    if (!this.vrMode || !this.lastFrame) return
+    const players = this.lastFrame.players
+    const sw = this.vrDetector.update(this.lastFrame, now, this.solo)
+    this.vrLastUpdate = sw
+    const readyPlayers = sw.mode === 'engaged' && sw.zoneProgress > 0.1 ? { P1: null, P2: players.P2 } : players
+    const rs = this.vrReadiness.update(readyPlayers, now, this.solo)
+    this.vrHandProgress = { P1: rs.lanes.P1.progress, P2: rs.lanes.P2.progress }
+    const handLatched = rs.lanes.P1.latched && (this.solo || rs.lanes.P2.latched)
+
+    if (sw.swipe) {
+      this.vrCardIdx = (this.vrCardIdx + (sw.swipe === 'next' ? 1 : -1) + GAME_ORDER.length) % GAME_ORDER.length
+      const nextGame = GAMES[GAME_ORDER[this.vrCardIdx]]
+      this.vrReadiness.reset()
+      this.vrFlash = {
+        label: sw.swipe === 'next' ? `NEXT ▶ ${nextGame.title}` : `◀ PREV ${nextGame.title}`,
+        color: GREEN,
+        dir: sw.swipe,
+        untilMs: now + 550,
+      }
+      this.vrEvents.push({
+        atMs: Math.round(now),
+        dir: sw.swipe,
+        lane: 'P1',
+        clutchHand: sw.clutchHand,
+        leftElbowDrop: Number(sw.leftElbowDrop.toFixed(2)),
+        rightElbowDrop: Number(sw.rightElbowDrop.toFixed(2)),
+        cardAfter: nextGame.title,
+      })
+      if (this.vrEvents.length > 100) this.vrEvents.shift()
+      if (this.vrRoutineStage !== 'running') {
+        this.audio.playSfx('good')
+      }
+    } else if (handLatched) {
+      const curGame = GAMES[GAME_ORDER[this.vrCardIdx]]
+      this.vrReadiness.reset()
+      this.vrFlash = {
+        label: `✋ ENTERED ${curGame.title.toUpperCase()}!`,
+        color: GREEN,
+        dir: 'enter',
+        untilMs: now + 900,
+      }
+      this.vrEvents.push({
+        atMs: Math.round(now),
+        dir: 'hand-up',
+        lane: 'P1',
+        clutchHand: null,
+        leftElbowDrop: Number(sw.leftElbowDrop.toFixed(2)),
+        rightElbowDrop: Number(sw.rightElbowDrop.toFixed(2)),
+        cardAfter: curGame.title,
+      })
+      if (this.vrRoutineStage !== 'running') {
+        this.audio.playSfx('ready')
+      }
+    }
+
+    // Guided VR Training Routine state machine
+    if (this.vrRoutineStage === 'idle' || this.vrRoutineStage === 'summary') return
+    if (this.vrRoutineStage === 'flash') {
+      this.vrRoutineElapsedMs += dtMs
+      if (this.vrRoutineElapsedMs >= ROUTINE_FLASH_MS) {
+        this.vrRoutineIdx += 1
+        if (this.vrRoutineIdx >= VR_ROUTINE_STEPS.length) {
+          this.vrRoutineStage = 'summary'
+          const passedCount = this.vrRoutineResults.filter((r) => r.passed).length
+          this.audio.playSfx(passedCount === VR_ROUTINE_STEPS.length ? 'perfect' : 'ready')
+          this.audio.speak(`VR routine complete! ${passedCount} of ${VR_ROUTINE_STEPS.length} passed.`)
+          this.updateRoutineSummaryBar()
+          this.renderControls()
+        } else {
+          this.vrRoutineStage = 'running'
+          this.vrRoutineElapsedMs = 0
+          this.vrDetector.reset()
+          this.vrReadiness.reset()
+          this.resetVrStepTrackers()
+          this.audio.playSfx('countdown')
+          this.audio.speak(VR_ROUTINE_STEPS[this.vrRoutineIdx].voice)
+        }
+      }
+      return
+    }
+
+    const def = VR_ROUTINE_STEPS[this.vrRoutineIdx]
+    this.vrRoutineElapsedMs += dtMs
+    if (sw.zoneProgress > this.vrStepPeakProgress) this.vrStepPeakProgress = sw.zoneProgress
+
+    let finished = false
+    let passed = false
+    let note = ''
+
+    if (def.expect === 'next' || def.expect === 'prev') {
+      if (sw.swipe === def.expect) {
+        finished = true
+        passed = true
+        note = `Clean ${def.expect === 'next' ? 'RIGHT ▶' : 'LEFT ◀'} trigger in ${(this.vrRoutineElapsedMs / 1000).toFixed(1)}s`
+      } else if (sw.swipe && sw.swipe !== def.expect) {
+        this.vrStepFalseTriggers += 1
+      } else if (this.vrRoutineElapsedMs >= def.durationMs) {
+        finished = true
+        passed = false
+        note = `Did not complete ${def.expect.toUpperCase()} arrow (peak fill ${Math.round(this.vrStepPeakProgress * 100)}%)`
+      }
+    } else if (def.expect === 'hand-up') {
+      if (sw.swipe) this.vrStepFalseTriggers += 1
+      if (handLatched) {
+        finished = true
+        passed = this.vrStepFalseTriggers === 0
+        note = passed ? 'Clean hand-up enter (0 side triggers)' : `Entered, but hit side arrow ${this.vrStepFalseTriggers}×`
+      } else if (this.vrRoutineElapsedMs >= def.durationMs) {
+        finished = true
+        passed = false
+        note = `Hand-up reached ${Math.round(this.vrHandProgress.P1 * 100)}%`
+      }
+    } else if (def.expect === 'idle') {
+      if (sw.swipe) this.vrStepFalseTriggers += 1
+      if (this.vrRoutineElapsedMs >= def.durationMs) {
+        finished = true
+        passed = this.vrStepFalseTriggers === 0
+        note = passed ? 'Zero false triggers while idle' : `Triggered ${this.vrStepFalseTriggers} false arrow(s)`
+      }
+    }
+
+    if (finished) {
+      const res: VrRoutineResult = {
+        id: def.id,
+        title: def.title,
+        expect: def.expect,
+        passed,
+        elapsedMs: Math.round(this.vrRoutineElapsedMs),
+        peakZoneProgress: Number(this.vrStepPeakProgress.toFixed(2)),
+        falseTriggers: this.vrStepFalseTriggers,
+        note,
+      }
+      this.vrRoutineResults.push(res)
+      this.vrRoutineLastFlash = res
+      this.vrRoutineStage = 'flash'
+      this.vrRoutineElapsedMs = 0
+      this.audio.playSfx(passed ? 'perfect' : 'miss')
+      this.audio.speak(passed ? `${def.title} passed!` : `${def.title} failed.`)
+    }
   }
 
   private selectTestPose(idx: number) {
@@ -752,6 +1163,21 @@ export class CameraSpaceLab {
       <button class="btn ${this.testMode ? 'btn-primary' : ''}" style="min-height:34px;padding:4px 12px;border-color:${GREEN};color:${this.testMode ? '#020617' : GREEN};" data-lab="test" ${canTest ? '' : 'disabled'}>
         ${this.testMode ? '🎯 Pose Test: ON' : '🎯 Pose Test'}
       </button>
+      <button class="btn ${this.vrMode ? 'btn-primary' : ''}" style="min-height:34px;padding:4px 12px;border-color:${VIOLET};color:${this.vrMode ? '#020617' : '#e9d5ff'};${this.vrMode ? `background:${VIOLET};` : ''}" data-lab="vr" ${camOn ? '' : 'disabled'}>
+        ${this.vrMode ? '🥽 VR Browse: ON' : '🥽 VR Browse'}
+      </button>
+      ${
+        this.vrMode
+          ? `
+            <button class="btn ${this.vrRoutineStage !== 'idle' ? 'btn-primary' : ''}" style="min-height:32px;padding:3px 10px;border-color:${GOLD};color:${this.vrRoutineStage !== 'idle' ? '#020617' : GOLD};${this.vrRoutineStage !== 'idle' ? `background:${GOLD};` : ''}" data-lab="vrRoutine">
+              ${this.vrRoutineStage !== 'idle' ? '⏹ Stop VR Routine' : '▶ Start VR Routine'}
+            </button>
+            <button class="btn" style="min-height:32px;padding:3px 10px;border-color:${GREEN};color:${GREEN};" data-lab="vrExport">
+              ⬇ VR Log JSON
+            </button>
+          `
+          : ''
+      }
       ${
         this.testMode
           ? `
@@ -779,10 +1205,14 @@ export class CameraSpaceLab {
         this.camera.stop()
         this.calibrating = false
         this.testMode = false
+        this.vrMode = false
+        this.vrRoutineStage = 'idle'
+        this.renderVrTunePanel()
         this.audio.stopSpeaking()
         this.lastFrame = null
         this.renderControls()
         this.updateCalBanner()
+        this.updateRoutineSummaryBar()
       } else {
         void this.startCamera()
       }
@@ -867,6 +1297,12 @@ export class CameraSpaceLab {
       else this.startTestRoutine()
     })
     this.topEl.querySelector('[data-lab="test"]')?.addEventListener('click', () => this.enterTestMode(!this.testMode))
+    this.topEl.querySelector('[data-lab="vr"]')?.addEventListener('click', () => this.enterVrMode(!this.vrMode))
+    this.topEl.querySelector('[data-lab="vrRoutine"]')?.addEventListener('click', () => {
+      if (this.vrRoutineStage !== 'idle') this.stopVrRoutine()
+      else this.startVrRoutine()
+    })
+    this.topEl.querySelector('[data-lab="vrExport"]')?.addEventListener('click', () => this.downloadVrLogJson())
     this.topEl.querySelector('[data-lab="prevPose"]')?.addEventListener('click', () => this.selectTestPose(this.testPoseIdx - 1))
     this.topEl.querySelector('[data-lab="nextPose"]')?.addEventListener('click', () => this.selectTestPose(this.testPoseIdx + 1))
     this.topEl.querySelector<HTMLSelectElement>('[data-lab="pose"]')?.addEventListener('change', (e) => {
@@ -1332,8 +1768,25 @@ export class CameraSpaceLab {
     }
 
     const activeSegments = this.testUpperOnly ? UPPER_BODY_SEGMENTS : SEGMENT_IDS
+    const vrNav = this.vrLastUpdate
+    const vrCardGame = GAMES[GAME_ORDER[this.vrCardIdx]]
 
-    this.panelEl.innerHTML = `
+    this.telemetryEl.innerHTML = `
+      ${
+        this.vrMode
+          ? `<div class="camlab-card" style="border-color:${VIOLET};">
+              <div style="font-weight:900;color:#e9d5ff;margin-bottom:4px;">🥽 LIVE VR HAND-ARROW TELEMETRY</div>
+              <div class="camlab-kv"><span>Driver</span><strong style="color:${P1_COLOR};">P1 ONLY (Single Steer)</strong></div>
+              <div class="camlab-kv"><span>Active Card</span><strong style="color:${P1_COLOR};">${this.vrCardIdx + 1}/${GAME_ORDER.length} · ${vrCardGame.title}</strong></div>
+              <div class="camlab-kv"><span>Switch State</span><strong style="color:${vrNav?.warning === 'both-elbows' ? GOLD : vrNav?.mode === 'engaged' ? VIOLET : vrNav?.mode === 'locked' ? GREEN : '#94a3b8'};">${vrNav?.warning === 'both-elbows' ? '⚠ BOTH ELBOWS UP (DISABLED)' : vrNav?.mode === 'engaged' ? `⇄ ENGAGED (${vrNav.clutchHand?.toUpperCase()})` : vrNav?.mode === 'locked' ? '✓ LOCKED (PULL HAND BACK)' : 'IDLE'}</strong></div>
+              <div class="camlab-kv"><span>Elbow Drop (≤${this.vrConfig.engageMaxDrop.toFixed(2)})</span><strong>L ${(vrNav?.leftElbowDrop ?? 1.2).toFixed(2)}× · R ${(vrNav?.rightElbowDrop ?? 1.2).toFixed(2)}× shW</strong></div>
+              <div class="camlab-kv"><span>Slide Animation</span><strong>${Math.round((vrNav?.slideProgress ?? 0) * 100)}%</strong></div>
+              <div class="camlab-kv"><span>Pose Latency</span><strong>${m.poseHz} Hz · ${m.inferenceMs.toFixed(1)} ms</strong></div>
+              <div class="camlab-kv"><span>Hand-Up Enter</span><strong>P1 ${Math.round(this.vrHandProgress.P1 * 100)}%${this.solo ? '' : ` · P2 ${Math.round(this.vrHandProgress.P2 * 100)}%`}</strong></div>
+              <div class="camlab-kv"><span>Logged VR Events</span><strong>${this.vrEvents.length}</strong></div>
+            </div>`
+          : ''
+      }
       ${
         this.testMode
           ? `<div class="camlab-card" style="border-color:${accColor};">
@@ -1556,6 +2009,8 @@ export class CameraSpaceLab {
 
           if (this.calibrating) {
             this.stepCalibration(now, dtMs)
+          } else if (this.vrMode) {
+            this.stepVrMode(now, dtMs)
           } else if (this.routineStage !== 'idle') {
             this.stepTestRoutine(now, dtMs)
           } else if (this.testMode) {
@@ -1948,6 +2403,254 @@ export class CameraSpaceLab {
     }
   }
 
+  private drawVrModeOverlay(ctx: CanvasRenderingContext2D, rect: ReturnType<typeof containRect>) {
+    const now = clock.now()
+    const nav = this.vrLastUpdate
+    const flashActive = Boolean(this.vrFlash && now < this.vrFlash.untilMs)
+
+    // 1. Draw side lift indicators + high-contrast Switch-Mode Silhouette (chest line, elbow/wrist dots, anchor drag arrow)
+    if (nav && this.vrRoutineStage !== 'summary') {
+      drawVrHandArrows(
+        ctx,
+        rect,
+        nav,
+        this.vrFlash && (this.vrFlash.dir === 'prev' || this.vrFlash.dir === 'next')
+          ? { dir: this.vrFlash.dir, active: flashActive }
+          : null,
+      )
+      drawVrSwitchSilhouette(ctx, rect, this.lastFrame, nav)
+    }
+
+    // 2. VR Routine Summary Scorecard
+    if (this.vrRoutineStage === 'summary') {
+      const passedCount = this.vrRoutineResults.filter((r) => r.passed).length
+      const overallPct = Math.round((passedCount / Math.max(1, VR_ROUTINE_STEPS.length)) * 100)
+      const overallColor = overallPct >= 85 ? GREEN : overallPct >= 60 ? GOLD : RED
+
+      ctx.save()
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.84)'
+      ctx.fillRect(rect.x, rect.y, rect.w, rect.h)
+
+      const hw = Math.min(rect.w * 0.84, 900)
+      const hh = Math.max(96, rect.h * 0.15)
+      const hx = rect.x + rect.w / 2 - hw / 2
+      const hy = rect.y + rect.h * 0.1
+      ctx.fillStyle = 'rgba(15, 10, 34, 0.96)'
+      ctx.strokeStyle = overallColor
+      ctx.lineWidth = 4
+      ctx.beginPath()
+      ctx.roundRect(hx, hy, hw, hh, 22)
+      ctx.fill()
+      ctx.stroke()
+
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillStyle = '#e9d5ff'
+      ctx.font = `900 ${Math.round(Math.min(22, hh * 0.24))}px system-ui, sans-serif`
+      ctx.fillText('🥽 VR BROWSE TRAINING RESULTS', rect.x + rect.w / 2, hy + hh * 0.3)
+      ctx.fillStyle = overallColor
+      ctx.font = `italic 900 ${Math.round(Math.min(44, hh * 0.44))}px "Arial Black", Impact, sans-serif`
+      ctx.fillText(`${passedCount} / ${VR_ROUTINE_STEPS.length} PASSED (${overallPct}%)`, rect.x + rect.w / 2, hy + hh * 0.7)
+
+      const cols = 3
+      const rows = Math.ceil(this.vrRoutineResults.length / cols)
+      const gap = 14
+      const gridW = Math.min(rect.w * 0.88, 960)
+      const gridX = rect.x + rect.w / 2 - gridW / 2
+      const gridY = hy + hh + 22
+      const cellW = (gridW - gap * (cols - 1)) / cols
+      const cellH = Math.min(148, (rect.h * 0.56 - gap * (rows - 1)) / Math.max(1, rows))
+
+      this.vrRoutineResults.forEach((r, i) => {
+        const col = i % cols
+        const row = Math.floor(i / cols)
+        const cx = gridX + col * (cellW + gap)
+        const cy = gridY + row * (cellH + gap)
+        const cc = r.passed ? GREEN : RED
+        ctx.fillStyle = 'rgba(10, 18, 36, 0.94)'
+        ctx.strokeStyle = cc
+        ctx.lineWidth = 3
+        ctx.beginPath()
+        ctx.roundRect(cx, cy, cellW, cellH, 16)
+        ctx.fill()
+        ctx.stroke()
+
+        ctx.fillStyle = '#f8fafc'
+        ctx.font = `900 ${Math.round(Math.min(16, cellW * 0.06))}px system-ui, sans-serif`
+        ctx.fillText(r.title, cx + cellW / 2, cy + cellH * 0.24)
+
+        ctx.fillStyle = cc
+        ctx.font = `900 ${Math.round(Math.min(26, cellH * 0.24))}px system-ui, sans-serif`
+        ctx.fillText(r.passed ? '✓ PASS' : '✗ FAIL', cx + cellW / 2, cy + cellH * 0.54)
+
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = `700 ${Math.round(Math.min(12, cellW * 0.042))}px system-ui, sans-serif`
+        ctx.fillText(r.note.slice(0, 42), cx + cellW / 2, cy + cellH * 0.82)
+      })
+      ctx.restore()
+      return
+    }
+
+    // 3. Top-Center Floating VR Game Card Carousel (slides live as you sweep your hand!)
+    const game = GAMES[GAME_ORDER[this.vrCardIdx]]
+    const cw = Math.min(rect.w * 0.44, 520)
+    const ch = Math.max(92, rect.h * 0.14)
+    const slideShiftX = nav?.mode === 'engaged' ? nav.slideProgress * Math.min(180, rect.w * 0.18) : 0
+    const cx = rect.x + rect.w / 2 - cw / 2 + slideShiftX
+    const cy = rect.y + rect.h * 0.085
+
+    ctx.save()
+    ctx.fillStyle = nav?.mode === 'engaged' ? 'rgba(30, 14, 62, 0.94)' : 'rgba(12, 10, 32, 0.9)'
+    ctx.strokeStyle = flashActive ? this.vrFlash!.color : nav?.mode === 'engaged' ? P1_COLOR : nav?.mode === 'locked' ? GREEN : VIOLET
+    ctx.lineWidth = flashActive || nav?.mode === 'engaged' ? 5 : 3
+    if (flashActive || nav?.mode === 'engaged') {
+      ctx.shadowColor = flashActive ? this.vrFlash!.color : P1_COLOR
+      ctx.shadowBlur = 24
+    }
+    ctx.beginPath()
+    ctx.roundRect(cx, cy, cw, ch, 20)
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = nav?.mode === 'engaged' ? P1_COLOR : nav?.mode === 'locked' ? GREEN : '#c4b5fd'
+    ctx.font = `800 ${Math.round(Math.min(14, ch * 0.15))}px system-ui, sans-serif`
+    const modeTag =
+      nav?.warning === 'both-elbows'
+        ? '⚠ BOTH ELBOWS UP · LOWER ONE ARM'
+        : nav?.mode === 'engaged'
+          ? `⇄ SWITCH MODE (${nav.clutchHand?.toUpperCase()} HAND)`
+          : nav?.mode === 'locked'
+            ? '✓ SWITCHED · PULL HAND BACK TO SWITCH AGAIN'
+            : 'LIFT ONE ELBOW TO CHEST TO SWITCH'
+    ctx.fillText(`${modeTag} · ${this.vrCardIdx + 1}/${GAME_ORDER.length}`, cx + cw / 2, cy + ch * 0.24)
+
+    ctx.fillStyle = '#ffffff'
+    ctx.font = `italic 900 ${Math.round(Math.min(30, ch * 0.34))}px "Arial Black", Impact, sans-serif`
+    ctx.fillText(game.title.toUpperCase(), cx + cw / 2, cy + ch * 0.56)
+
+    ctx.fillStyle = flashActive ? this.vrFlash!.color : '#94a3b8'
+    ctx.font = `800 ${Math.round(Math.min(14, ch * 0.15))}px system-ui, sans-serif`
+    ctx.fillText(
+      flashActive ? this.vrFlash!.label : 'ELBOW AT CHEST → SLIDE LEFT (NEXT ▶) OR RIGHT (◀ PREV)',
+      cx + cw / 2,
+      cy + ch * 0.84,
+    )
+
+    // 4. Guided VR Routine Prompt / Flash Card (middle of screen)
+    if (this.vrRoutineStage === 'running' || this.vrRoutineStage === 'flash') {
+      const def = VR_ROUTINE_STEPS[this.vrRoutineIdx]
+      const pw = Math.min(rect.w * 0.54, 580)
+      const ph = Math.max(114, rect.h * 0.17)
+      const px = rect.x + rect.w / 2 - pw / 2
+      const py = cy + ch + 18
+
+      if (this.vrRoutineStage === 'flash' && this.vrRoutineLastFlash) {
+        const fc = this.vrRoutineLastFlash.passed ? GREEN : RED
+        ctx.fillStyle = 'rgba(6, 11, 24, 0.94)'
+        ctx.strokeStyle = fc
+        ctx.lineWidth = 4.5
+        ctx.beginPath()
+        ctx.roundRect(px, py, pw, ph, 20)
+        ctx.fill()
+        ctx.stroke()
+
+        ctx.fillStyle = fc
+        ctx.font = `italic 900 ${Math.round(Math.min(42, ph * 0.38))}px "Arial Black", Impact, sans-serif`
+        ctx.fillText(this.vrRoutineLastFlash.passed ? '✓ PASSED!' : '✗ MISSED', px + pw / 2, py + ph * 0.42)
+        ctx.fillStyle = '#e2e8f0'
+        ctx.font = `800 ${Math.round(Math.min(16, ph * 0.16))}px system-ui, sans-serif`
+        ctx.fillText(this.vrRoutineLastFlash.note, px + pw / 2, py + ph * 0.78)
+      } else if (def) {
+        ctx.fillStyle = 'rgba(6, 11, 24, 0.9)'
+        ctx.strokeStyle = GOLD
+        ctx.lineWidth = 3.5
+        ctx.beginPath()
+        ctx.roundRect(px, py, pw, ph, 20)
+        ctx.fill()
+        ctx.stroke()
+
+        ctx.fillStyle = GOLD
+        ctx.font = `900 ${Math.round(Math.min(15, ph * 0.15))}px system-ui, sans-serif`
+        ctx.fillText(`VR ROUTINE · STEP ${this.vrRoutineIdx + 1} / ${VR_ROUTINE_STEPS.length}`, px + pw / 2, py + ph * 0.22)
+
+        ctx.fillStyle = '#ffffff'
+        ctx.font = `italic 900 ${Math.round(Math.min(30, ph * 0.28))}px "Arial Black", Impact, sans-serif`
+        ctx.fillText(def.title, px + pw / 2, py + ph * 0.52)
+
+        ctx.fillStyle = '#cbd5e1'
+        ctx.font = `700 ${Math.round(Math.min(15, ph * 0.14))}px system-ui, sans-serif`
+        ctx.fillText(def.cue, px + pw / 2, py + ph * 0.75)
+
+        // Countdown bar
+        const remFrac = Math.max(0, 1 - this.vrRoutineElapsedMs / def.durationMs)
+        const bw = pw - 44
+        ctx.fillStyle = '#1e293b'
+        ctx.beginPath()
+        ctx.roundRect(px + 22, py + ph - 16, bw, 8, 4)
+        ctx.fill()
+        ctx.fillStyle = GOLD
+        ctx.beginPath()
+        ctx.roundRect(px + 22, py + ph - 16, bw * remFrac, 8, 4)
+        ctx.fill()
+      }
+    }
+
+    // 5. Bottom Distance-Readable Live Hand-Arrow & Hand-Up Meters
+    const mw = Math.min(rect.w * 0.64, 680)
+    const mh = Math.max(76, rect.h * 0.11)
+    const mx = rect.x + rect.w / 2 - mw / 2
+    const my = rect.y + rect.h - mh - rect.h * 0.04
+
+    ctx.fillStyle = 'rgba(6, 11, 24, 0.92)'
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.65)'
+    ctx.lineWidth = 2.5
+    ctx.beginPath()
+    ctx.roundRect(mx, my, mw, mh, 18)
+    ctx.fill()
+    ctx.stroke()
+
+    const arrowProg = nav?.zoneProgress ?? 0
+    const handPct = this.vrHandProgress.P1
+
+    const drawBar = (label: string, frac: number, col: string, rowIdx: number) => {
+      const y = my + 16 + rowIdx * ((mh - 24) / 2)
+      const lx = mx + 18
+      const barX = mx + 210
+      const barW = mw - 285
+      ctx.textAlign = 'left'
+      ctx.fillStyle = '#e2e8f0'
+      ctx.font = '800 13px system-ui, sans-serif'
+      ctx.fillText(label, lx, y + 6)
+
+      ctx.fillStyle = '#1e293b'
+      ctx.beginPath()
+      ctx.roundRect(barX, y, barW, 12, 6)
+      ctx.fill()
+
+      ctx.fillStyle = col
+      ctx.beginPath()
+      ctx.roundRect(barX, y, Math.min(1, frac) * barW, 12, 6)
+      ctx.fill()
+
+      ctx.textAlign = 'right'
+      ctx.fillStyle = frac >= 1 ? GREEN : '#cbd5e1'
+      ctx.font = '900 13px ui-monospace, monospace'
+      ctx.fillText(`${Math.round(frac * 100)}%`, mx + mw - 16, y + 6)
+    }
+
+    drawBar(
+      nav?.activeZone === 'prev' ? '◀ LEFT ARROW HOLD' : nav?.activeZone === 'next' ? '▶ RIGHT ARROW HOLD' : '◀▶ SIDE ARROW TARGET',
+      arrowProg,
+      arrowProg >= 1 ? GREEN : P1_COLOR,
+      0,
+    )
+    drawBar('✋ HAND UP TO ENTER', handPct, handPct >= 1 ? GREEN : GOLD, 1)
+    ctx.restore()
+  }
+
   private drawFrame() {
     const ctx = this.ctx
     const viewW = this.canvas.width
@@ -2052,8 +2755,10 @@ export class CameraSpaceLab {
       }
     }
 
-    // Guided Movement Test Routine overlay OR Pose Test Mode overlay
-    if (this.routineStage !== 'idle') {
+    // VR Browse Test & Train overlay OR Guided Movement Test Routine OR Pose Test Mode
+    if (this.vrMode) {
+      this.drawVrModeOverlay(ctx, rect)
+    } else if (this.routineStage !== 'idle') {
       this.drawRoutineOverlay(ctx, rect)
     } else if (this.testMode) {
       this.drawTestModeOverlay(ctx, rect)

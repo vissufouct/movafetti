@@ -62,28 +62,35 @@ type OEState = {
  */
 export class OneEuroTrackFilter {
   private js: Record<JointName, OEState>
-  private minConfidence = 0.6
+  private minConfidence = 0.52
   private holdTauMs = 90
   private velocityWindowMs = 100
-  private displayBridgeMs = 150
+  private displayBridgeMs = 240
 
   constructor(readonly lane: Lane) {
     this.js = Object.fromEntries(
-      JOINTS.map((n) => [
-        n,
-        {
-          fx: new OneEuroScalar(1.6, 0.007, 1.0),
-          fy: new OneEuroScalar(1.6, 0.007, 1.0),
-          hx: 0,
-          hy: 0,
-          x: 0,
-          y: 0,
-          init: false,
-          lastT: 0,
-          lastReliableT: -Infinity,
-          hist: [],
-        },
-      ]),
+      JOINTS.map((n) => {
+        // Balanced low-lag One-Euro profile for hands & elbows (responsive without amplifying far-range jitter)
+        const isArmDistal = n === 'lWrist' || n === 'rWrist' || n === 'lElbow' || n === 'rElbow'
+        const minCutoff = isArmDistal ? 2.4 : 1.6
+        const beta = isArmDistal ? 0.02 : 0.008
+        const dCutoff = isArmDistal ? 1.2 : 1.0
+        return [
+          n,
+          {
+            fx: new OneEuroScalar(minCutoff, beta, dCutoff),
+            fy: new OneEuroScalar(minCutoff, beta, dCutoff),
+            hx: 0,
+            hy: 0,
+            x: 0,
+            y: 0,
+            init: false,
+            lastT: 0,
+            lastReliableT: -Infinity,
+            hist: [],
+          },
+        ]
+      }),
     ) as unknown as Record<JointName, OEState>
   }
 
@@ -163,13 +170,24 @@ export class AntiTeleportGuard {
   }
 
   /**
-   * Rejects single-frame impossible teleports (> 0.36 H in one frame) or
-   * anatomically impossible limb stretches (> 1.85× calibrated forearm/upperArm).
-   * Holds the last clean joint for up to 2 frames before accepting a genuine fast move.
+   * Rejects single-frame impossible teleports (> 0.48 H in one frame) or
+   * anatomically impossible limb stretches (> 2.5× max of calibrated or live-estimated arm length).
+   * Uses live torso scale as a floor so an outdated/placeholder calibration never falsely freezes motion.
    */
   apply(pf: PlayerFrame, cal: Calibration | undefined, nowMs: number): PlayerFrame {
     if (!pf.valid || !cal) return pf
-    const maxJumpPx = cal.H * 0.36
+    const shOk = pf.j.lShoulder.ok && pf.j.rShoulder.ok
+    const hipOk = pf.j.lHip.ok && pf.j.rHip.ok
+    const liveTorso =
+      shOk && hipOk
+        ? Math.hypot(
+            (pf.j.lHip.x + pf.j.rHip.x) / 2 - (pf.j.lShoulder.x + pf.j.rShoulder.x) / 2,
+            (pf.j.lHip.y + pf.j.rHip.y) / 2 - (pf.j.lShoulder.y + pf.j.rShoulder.y) / 2,
+          )
+        : 0
+    const liveShW = shOk ? dist(pf.j.lShoulder, pf.j.rShoulder) : 0
+    const safeH = Math.max(cal.H, liveTorso * 2.3, liveShW * 3.0)
+    const maxJumpPx = safeH * 0.40
     const j: Record<JointName, PJoint> = { ...pf.j }
     const display: Record<JointName, PJoint> = { ...pf.display }
 
@@ -177,7 +195,7 @@ export class AntiTeleportGuard {
       const cur = j[n]
       if (!cur.ok) continue
       const p = this.prev[n]
-      if (p && nowMs - p.t < 140) {
+      if (p && nowMs - p.t < 120) {
         const d = Math.hypot(cur.x - p.x, cur.y - p.y)
         if (d > maxJumpPx && p.streak < 2) {
           // Reject 1–2 frame teleport glitch
@@ -192,12 +210,13 @@ export class AntiTeleportGuard {
       this.prev[n] = { x: cur.x, y: cur.y, t: nowMs, streak: 0 }
     }
 
-    // Check extreme forearm/upper-arm stretch relative to calibrated limb length
-    const clampLimb = (parent: JointName, child: JointName, maxLen: number) => {
+    // Only clamp extreme impossible limb teleports (> 2.5× safe arm length)
+    const clampLimb = (parent: JointName, child: JointName, calLen: number) => {
       if (!j[parent].ok || !j[child].ok) return
+      const safeLen = Math.max(calLen, safeH * 0.2)
       const d = dist(j[parent], j[child])
-      if (d > maxLen * 1.95 && d > 1) {
-        const s = (maxLen * 1.45) / d
+      if (d > safeLen * 2.5 && d > 1) {
+        const s = (safeLen * 1.8) / d
         const clamped: PJoint = {
           x: j[parent].x + (j[child].x - j[parent].x) * s,
           y: j[parent].y + (j[child].y - j[parent].y) * s,

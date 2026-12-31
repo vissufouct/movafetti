@@ -4,7 +4,7 @@ import type { GameId } from '../core/types'
 import { getGameMeta, getLanguage, localizeCue, t as tr } from '../core/i18n'
 
 const P1 = '#22e5ff'
-const P2 = '#ff8a1f'
+const P2 = '#84ff00'
 const RED = '#ff3355'
 const GOLD = '#ffd84d'
 const LIME = '#a3e635'
@@ -15,7 +15,6 @@ const SHORT_SUB: Record<GameId, string> = {
   'pose-wall': 'Match the shape & hold still',
   'laser-dodge': 'Dodge red · Grab gold',
   'rhythm-strike': 'Hit rings on the beat',
-  'pose-copycat': 'Freeze a pose · Copy it',
   'puppet-volley': 'Keep it up · Over the net',
   'avatar-brawl': 'Move · Punch · Kick · Block',
   'lava-circle': 'Jump outside lava first!',
@@ -24,6 +23,8 @@ const SHORT_SUB: Record<GameId, string> = {
   'sky-juggle': 'Keep most balls in the air',
   'pose-memory': 'Memorize 6 poses · Recall them',
   'jump-tug': 'Jump fast to push the rope flag',
+  'cyber-hoverboard': 'Lean left/right · Jump hurdles · Hit ramps',
+  'fruit-slice': 'Swipe fast to slice fruit · Avoid bombs!',
 }
 
 function drawTag(ctx: CanvasRenderingContext2D, x: number, y: number, rawText: string, color: string) {
@@ -431,28 +432,6 @@ export function drawGameIntro(
         })
       }
     }
-  } else if (gameId === 'pose-copycat') {
-    const poses = [
-      { lArmAngle: 2.55, rArmAngle: 0.25, rLegSpread: 0.5, lean: 0.14 },
-      { lArmAngle: 1.9, rArmAngle: 1.2, lLegSpread: 0.45, rLegSpread: 0.45, lean: 0 },
-      { lArmAngle: 3.1, rArmAngle: 0.7, lLegSpread: 0.35, crouch: 0.55, lean: -0.16 },
-    ] as const
-    drawStepStrip(
-      ctx,
-      cx,
-      stageY + 22,
-      pt ? ['1. FAZ UMA POSE', '2. PARCEIRO COPIA', '3. TROCAM DE VEZ'] : ['1. STRIKE POSE', '2. PARTNER COPIES', '3. SWAP TURNS'],
-      phase,
-    )
-    const cur = poses[phase]
-    const copied = t > 0.4
-    drawStick(ctx, p1X, floorY, figH, P1, { ...cur, dots: ['hands', 'knees'] })
-    drawStick(ctx, p2X, floorY, figH, P2, {
-      ...(copied ? cur : { lArmAngle: -2.2, rArmAngle: -0.9, rLegSpread: 0.2 }),
-      dots: ['hands', 'knees'],
-    })
-    drawTag(ctx, p1X, stageY + 54, pt ? '1. BLOQUEIA POSE' : '1. LOCK POSE', P1)
-    drawTag(ctx, p2X, stageY + 54, copied ? (pt ? '2. IGUAL! +100' : '2. MATCH! +100') : (pt ? '2. COPIA!' : '2. COPY IT'), copied ? '#34d399' : P2)
   } else if (gameId === 'puppet-volley') {
     drawStepStrip(
       ctx,
@@ -664,6 +643,55 @@ export function drawGameIntro(
     drawStick(ctx, p1X, floorY, figH, P1, { jumpY: j1 })
     if (!solo) drawStick(ctx, p2X, floorY, figH, P2, { jumpY: Math.abs(Math.sin(t * Math.PI * 2)) * 18 })
     drawTag(ctx, cx, stageY + 22, 'JUMP FAST → PUSH FLAG!', GOLD)
+  } else if (gameId === 'cyber-hoverboard') {
+    const vLabel = pt ? 'HOVERBOARD CYBER' : 'CYBER HOVERBOARD'
+    const accent = '#f472b6'
+    // Perspective 3-lane highway preview
+    const hY = stageY + stageH * 0.24
+    ctx.fillStyle = 'rgba(12, 18, 36, 0.72)'
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    ctx.moveTo(cx - stageW * 0.08, hY)
+    ctx.lineTo(cx + stageW * 0.08, hY)
+    ctx.lineTo(cx + stageW * 0.36, floorY + 6)
+    ctx.lineTo(cx - stageW * 0.36, floorY + 6)
+    ctx.closePath()
+    ctx.fill()
+    ctx.stroke()
+    const laneOffset = phase === 0 ? -stageW * 0.16 : phase === 1 ? 0 : stageW * 0.16
+    const jY = phase === 1 ? Math.sin(t * Math.PI) * figH * 0.34 : 0
+    const cr = phase === 2 ? 0.9 : 0
+    drawStick(ctx, cx + laneOffset, floorY, figH * 0.92, accent, { jumpY: jY, crouch: cr, dots: ['hands', 'feet'] })
+    drawTag(ctx, cx, stageY + 22, vLabel, accent)
+    drawTag(
+      ctx,
+      cx,
+      stageY + 52,
+      phase === 0 ? (pt ? '◀ MUDA DE FAIXA ▶' : '◀ SWITCH LANES ▶') : phase === 1 ? (pt ? '▲ SALTA BARREIRAS!' : '▲ JUMP BARRIERS!') : (pt ? '▼ BAIXA NOS PORTÕES!' : '▼ DUCK GATES!'),
+      GOLD,
+    )
+  } else if (gameId === 'fruit-slice') {
+    const slashX = cx - stageW * 0.28 + t * stageW * 0.56
+    const slashY = stageY + stageH * 0.62 - t * stageH * 0.32
+    ctx.strokeStyle = P1
+    ctx.lineWidth = 8
+    ctx.lineCap = 'round'
+    ctx.beginPath()
+    ctx.moveTo(cx - stageW * 0.28, stageY + stageH * 0.62)
+    ctx.lineTo(slashX, slashY)
+    ctx.stroke()
+    ctx.fillStyle = '#22c55e'
+    ctx.beginPath()
+    ctx.arc(cx - 28, stageY + stageH * 0.48, 18, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#fb923c'
+    ctx.beginPath()
+    ctx.arc(cx + 34, stageY + stageH * 0.38, 16, 0, Math.PI * 2)
+    ctx.fill()
+    drawStick(ctx, p1X, floorY, figH, P1, { lArmAngle: -1.8 + t * 2.4, rArmAngle: -0.4 + t * 1.8, dots: ['hands'] })
+    if (!solo) drawStick(ctx, p2X, floorY, figH, P2, { lArmAngle: -2.2, rArmAngle: 0.4 - t * 1.6, dots: ['hands'] })
+    drawTag(ctx, cx, stageY + 22, pt ? '🍉 CORTA FRUTA · EVITA 💣!' : '🍉 SLICE FRUIT · AVOID 💣!', GOLD)
   }
 
   const footerTop = y0 + ch - footerH
@@ -806,16 +834,6 @@ export function drawGamePreview(
     drawStick(ctx, p1X, floorY, figH, P1, { punchDir: hit ? 1 : 0 })
     drawStick(ctx, p2X, floorY, figH, P2, { punchDir: hit ? -1 : 0 })
     drawTag(ctx, cx, 18, hit ? 'PERFECT!' : 'HIT ON BEAT', hit ? GOLD : P1)
-  } else if (gameId === 'pose-copycat') {
-    const copied = t > 0.45
-    drawStick(ctx, p1X, floorY, figH, P1, { lArmAngle: 2.6, rArmAngle: 0.2, rLegSpread: 0.5 })
-    drawStick(ctx, p2X, floorY, figH, P2, {
-      lArmAngle: copied ? 2.6 : -2.2,
-      rArmAngle: copied ? 0.2 : -0.9,
-      rLegSpread: copied ? 0.5 : 0.2,
-    })
-    drawTag(ctx, p1X, 18, 'FREEZE', P1)
-    drawTag(ctx, p2X, 18, copied ? 'MATCH!' : 'COPY', copied ? '#34d399' : P2)
   } else if (gameId === 'puppet-volley') {
     ctx.strokeStyle = P1
     ctx.lineWidth = 4
@@ -918,6 +936,35 @@ export function drawGamePreview(
     drawStick(ctx, p1X, floorY, figH, P1, { jumpY: Math.abs(Math.sin(t * Math.PI * 4)) * 22 })
     drawStick(ctx, p2X, floorY, figH, P2)
     drawTag(ctx, cx, 16, 'JUMP TO PUSH FLAG!', GOLD)
+  } else if (gameId === 'cyber-hoverboard') {
+    const accent = '#f472b6'
+    const tag = 'LEAN & JUMP!'
+    ctx.strokeStyle = accent
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.moveTo(cx - 22, 30)
+    ctx.lineTo(24, floorY)
+    ctx.moveTo(cx + 22, 30)
+    ctx.lineTo(w - 24, floorY)
+    ctx.stroke()
+    drawStick(ctx, cx + Math.sin(t * Math.PI * 2) * 34, floorY, figH * 0.85, accent, { jumpY: Math.abs(Math.sin(t * Math.PI * 2)) * 16 })
+    drawTag(ctx, cx, 16, tag, accent)
+  } else if (gameId === 'fruit-slice') {
+    ctx.strokeStyle = P1
+    ctx.lineWidth = 4
+    ctx.beginPath()
+    ctx.moveTo(22, floorY - 20)
+    ctx.lineTo(w - 22, 26)
+    ctx.stroke()
+    ctx.fillStyle = '#22c55e'
+    ctx.beginPath()
+    ctx.arc(cx - 18, floorY - 44, 10, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#fb923c'
+    ctx.beginPath()
+    ctx.arc(cx + 22, floorY - 62, 9, 0, Math.PI * 2)
+    ctx.fill()
+    drawTag(ctx, cx, 16, 'SLICE FRUIT!', GOLD)
   }
   ctx.restore()
 }

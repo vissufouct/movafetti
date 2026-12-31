@@ -1,6 +1,14 @@
 import { AudioEngine } from '../audio/engine'
-import { AntiTeleportGuard, AutoScaleAdapter, computeDynamicRoi, OneEuroTrackFilter } from '../core/accuracy-lab'
-import { Calibrator, DriftMonitor, evaluateSpotLock, type Calibration, type SpotLockIssue, type SpotLockState } from '../core/calibration'
+import { AntiTeleportGuard, AutoScaleAdapter, OneEuroTrackFilter } from '../core/accuracy-lab'
+import {
+  Calibrator,
+  DriftMonitor,
+  evaluateSpotLock,
+  makeAutoCalibration,
+  type Calibration,
+  type SpotLockIssue,
+  type SpotLockState,
+} from '../core/calibration'
 import { clock } from '../core/clock'
 import { ENGINE_TUNING, MatchEngine, type PauseReason } from '../core/engine'
 import { TrackFilter } from '../core/filter'
@@ -8,6 +16,8 @@ import { toDisplayPose } from '../core/landmarks'
 import { LaneTracker } from '../core/lanes'
 import { inferLowerBody } from '../core/lower-body-infer'
 import { ReadinessController, type ReadyState } from '../core/readiness'
+import { VrSwipeDetector, type VrNavUpdate } from '../core/vr-nav'
+import { containRect } from '../core/transform'
 import { makeRng, newSeed, shuffle } from '../core/rng'
 import {
   advanceCircuit,
@@ -65,7 +75,6 @@ import {
 } from '../online/codec'
 import { OnlinePeerSession, type OnlineConnectionState, type OnlineMetrics, type OnlineRole } from '../online/peer'
 import { laserDodgeGame, replayInterruptedCues, validateLaserPractice, type LaserState } from '../games/laser-dodge'
-import { poseCopycatGame, validateCopycatPractice } from '../games/pose-copycat'
 import { poseWallGame, replayCurrentWall, validatePoseWallPractice, type PoseWallState } from '../games/pose-wall'
 import { puppetVolleyGame, validateVolleyPractice } from '../games/puppet-volley'
 import { barBoundaryBefore, rhythmStrikeGame, RHYTHM_TUNING, validateRhythmPractice, type RhythmEvent, type RhythmState } from '../games/rhythm-strike'
@@ -76,6 +85,8 @@ import { bugSmashGame, validateBugPractice, type BugEvent } from '../games/bug-s
 import { skyJuggleGame, validateJugglePractice } from '../games/sky-juggle'
 import { poseMemoryGame, validateMemoryPractice } from '../games/pose-memory'
 import { jumpTugGame, validateTugPractice } from '../games/jump-tug'
+import { depthRushGame, depthRushVariantOf, validateDepthRushPractice } from '../games/depth-rush'
+import { fruitSliceGame, validateFruitPractice } from '../games/fruit-slice'
 import { drawGameIntro, drawGamePreview } from '../render/intro'
 import { launchWinnerConfetti } from '../render/confetti'
 import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
@@ -87,6 +98,8 @@ import {
   drawCalibrationOverlay,
   drawGameOverlay,
   drawLiveSkeleton,
+  drawVrHandArrows,
+  drawVrSwitchSilhouette,
   drawReadyOverlay,
   drawRemoteNeonAvatar,
   drawSetupGuides,
@@ -98,6 +111,7 @@ import { gameDiagramSvg } from '../ui/diagrams'
 export type ScreenId =
   | 'home'
   | 'choose'
+  | 'vr-browse'
   | 'online-lobby'
   | 'tournament-setup'
   | 'tournament-bracket'
@@ -131,7 +145,6 @@ export class MotionPartyApp {
   private antiTeleport: Record<Lane, AntiTeleportGuard> = { P1: new AntiTeleportGuard(), P2: new AntiTeleportGuard() }
   private autoScale: Record<Lane, AutoScaleAdapter> = { P1: new AutoScaleAdapter(), P2: new AutoScaleAdapter() }
   private activeRoi: { x: number; y: number; w: number; h: number } | null = null
-  private roiEmptyStreak = 0
   private calibrators: Record<Lane, Calibrator> = { P1: new Calibrator('P1'), P2: new Calibrator('P2') }
   private calibrations: Partial<Record<Lane, Calibration>> = {}
   /** Per-player calibration cache for Tournament / 3+ players (cleared on End Session / New Tournament). */
@@ -149,6 +162,12 @@ export class MotionPartyApp {
   private calBipCount = 0
   private driftMonitors: Record<Lane, DriftMonitor> = { P1: new DriftMonitor(), P2: new DriftMonitor() }
   private readiness = new ReadinessController()
+  private vrSwipe = new VrSwipeDetector()
+  private vrLastNav: VrNavUpdate | null = null
+  private vrLastValidFrame: { frame: FrameInput; atMs: number } | null = null
+  private vrTwoPoseStreak = 0
+  private vrUse2pTracking = false
+  private vrSwipeFlash: { dir: 'prev' | 'next'; untilMs: number } | null = null
   private particles = new ParticleSystem()
   private cpuPartner = new SoloCpuPartner()
 
@@ -244,6 +263,8 @@ export class MotionPartyApp {
   private stopConfetti: (() => void) | null = null
   private arenaCelebrateUntilMs: number | null = null
   private arenaCelebrateResult: Result | null = null
+  private recalRestartMatch = false
+  private baseCalH: Partial<Record<Lane, number>> = {}
 
   constructor(root: HTMLElement) {
     this.root = root
@@ -478,11 +499,9 @@ export class MotionPartyApp {
       this.prevScreen !== 'calibrate' &&
       this.prevScreen !== 'settings'
     ) {
-      if (this.hasCalibrations) {
-        this.enterReady()
-      } else {
-        this.startCalibration()
-      }
+      // Decision #1: auto-calibrate silently on camera start so players jump straight into fun!
+      this.ensureAutoCalibrations()
+      this.enterReady()
       return
     }
     this.renderUI()
@@ -700,6 +719,36 @@ export class MotionPartyApp {
    * - In Tournament mode, reuses cached calibrations for players already calibrated
    *   earlier so each new player is calibrated ONCE the first time they are called!
    */
+  /**
+   * Silently build or refresh calibrations from the current live frame (or safe proportional defaults)
+   * so players never face mandatory calibration friction unless they manually choose Recalibrate.
+   */
+  private ensureAutoCalibrations() {
+    const smallRoom = this.settings.smallRoom
+    if (!this.calibrations.P1) {
+      this.calibrations.P1 = makeAutoCalibration(
+        'P1',
+        this.frameW,
+        this.frameH,
+        this.lastFrame?.players.P1 ?? null,
+        this.isPureSolo,
+        smallRoom,
+      )
+      this.baseCalH.P1 = this.calibrations.P1.H
+    }
+    if (!this.isSolo && !this.calibrations.P2) {
+      this.calibrations.P2 = makeAutoCalibration(
+        'P2',
+        this.frameW,
+        this.frameH,
+        this.lastFrame?.players.P2 ?? null,
+        false,
+        smallRoom,
+      )
+      this.baseCalH.P2 = this.calibrations.P2.H
+    }
+  }
+
   private startCalibration(forceAll = false) {
     this.audio.ensure()
     this.driftWarning = false
@@ -812,11 +861,12 @@ export class MotionPartyApp {
 
   private introNext: 'auto' | 'ready' | 'home' | 'choose' = 'auto'
 
+  private introAutoCalibrated = false
+
   private get introWaitForHand(): boolean {
     return (
       (this.introNext === 'ready' || this.introNext === 'auto') &&
-      (this.camera.isActive || Boolean(this.synthetic)) &&
-      this.hasCalibrations
+      (this.camera.isActive || Boolean(this.synthetic))
     )
   }
 
@@ -862,11 +912,19 @@ export class MotionPartyApp {
   private enterIntro(next: 'auto' | 'ready' | 'home' | 'choose' = 'auto') {
     this.introStartMs = clock.now()
     this.introNext = next
+    this.introAutoCalibrated = false
     if (this.synthetic) {
       this.synthetic.centerSolo = this.isPureSolo
     }
     this.readiness.reset()
     this.lastCountdownDigit = null
+    if (next === 'auto' || next === 'ready') {
+      this.ensureAutoCalibrations()
+      // Silently enable live camera in the background while game instructions show
+      if (!this.camera.isActive && !this.synthetic) {
+        void this.startLiveCamera()
+      }
+    }
     this.go('intro')
     const howToVoice = getHowToPlayVoice(this.selectedGame)
     if (this.playMode === 'circuit' && this.circuit && (next === 'ready' || this.introWaitForHand)) {
@@ -894,10 +952,9 @@ export class MotionPartyApp {
     }
     if (!this.camera.isActive && !this.synthetic) {
       this.go('setup')
-    } else if (!this.hasCalibrations) {
-      this.startCalibration()
     } else {
-      // Hands-free: go straight to arena & wait for HAND UP TO START
+      // Auto-calibrate silently if needed and go straight to arena / warm-up hands-free
+      this.ensureAutoCalibrations()
       this.enterReady()
     }
   }
@@ -925,22 +982,27 @@ export class MotionPartyApp {
   }
 
   private manualStartReady() {
-    const ok = this.isSolo
-      ? Boolean(this.lastFrame?.players.P1?.valid)
-      : Boolean(this.lastFrame?.players.P1?.valid && this.lastFrame?.players.P2?.valid)
-    if (this.readiness.triggerStart(ok, clock.now())) {
+    // Explicit manual Start click should always trigger the countdown (never silently fail if P2 isn't in frame yet)
+    if (this.readiness.triggerStart(true, clock.now())) {
       this.audio.playSfx('ready')
+    } else if (this.screen === 'intro' || this.screen === 'ready') {
+      this.ensureAutoCalibrations()
+      this.startMatch()
     }
   }
 
   private startMatch(
-    swapCopycat = false,
+    _swapCopycat = false,
     onlineOverride?: { seed: number; matchId: string; difficulty: Difficulty; lowImpact: boolean; rhythmMode: RhythmMode; timeLimitMs?: number },
   ) {
-    if (!this.hasCalibrations || !this.calibrations.P1) {
+    this.recalRestartMatch = false
+    this.ensureAutoCalibrations()
+    if (!this.calibrations.P1) {
       this.startCalibration()
       return
     }
+    this.baseCalH.P1 = this.calibrations.P1.H
+    if (this.calibrations.P2) this.baseCalH.P2 = this.calibrations.P2.H
     const baseP1 = this.calibrations.P1
     const adaptedP1: Calibration =
       this.synthetic && this.isSolo
@@ -990,13 +1052,6 @@ export class MotionPartyApp {
         this.audio.startPercussion(bpm, RHYTHM_TUNING.countInBeats + RHYTHM_TUNING.playableBeats, 0)
         break
       }
-      case 'pose-copycat':
-        eng = new MatchEngine(
-          poseCopycatGame as Game<unknown, GameInput, unknown, unknown>,
-          { difficulty: diff, lowImpact, swapStarter: swapCopycat, calibrations: cals, timeLimitMs },
-          seed,
-        )
-        break
       case 'puppet-volley':
         eng = new MatchEngine(puppetVolleyGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
         break
@@ -1020,6 +1075,27 @@ export class MotionPartyApp {
         break
       case 'jump-tug':
         eng = new MatchEngine(jumpTugGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs }, seed)
+        break
+      case 'cyber-hoverboard':
+        eng = new MatchEngine(
+          depthRushGame as Game<unknown, GameInput, unknown, unknown>,
+          {
+            variant: depthRushVariantOf(this.selectedGame),
+            difficulty: diff,
+            lowImpact,
+            calibrations: cals,
+            timeLimitMs,
+            soloPure: this.isPureSolo,
+          },
+          seed,
+        )
+        break
+      case 'fruit-slice':
+        eng = new MatchEngine(
+          fruitSliceGame as Game<unknown, GameInput, unknown, unknown>,
+          { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs },
+          seed,
+        )
         break
     }
 
@@ -1105,7 +1181,16 @@ export class MotionPartyApp {
         this.audio.playSfx('warn')
         break
       case 'orb-collect':
+      case 'coin':
+      case 'boost':
+      case 'ramp':
         this.audio.playSfx('orb')
+        break
+      case 'slice':
+        this.audio.playSfx('perfect')
+        break
+      case 'bomb':
+        this.audio.playSfx('hit')
         break
       case 'wall-pass':
       case 'point':
@@ -1173,6 +1258,7 @@ export class MotionPartyApp {
   private pollProvider(now: number) {
     const activeStage =
       this.screen === 'setup' ||
+      this.screen === 'vr-browse' ||
       this.screen === 'calibrate' ||
       this.screen === 'practice' ||
       this.screen === 'intro' ||
@@ -1204,10 +1290,8 @@ export class MotionPartyApp {
         const cal = this.calibrations[localLane]
         if (cal) {
           localFiltered = this.antiTeleport[localLane].apply(localFiltered, cal, raw.captureMs)
-          const adapted = this.autoScale[localLane].update(localFiltered, cal, this.settings.smallRoom, raw.captureMs)
-          this.calibrations[localLane] = adapted
           if (this.settings.smallRoom) {
-            localFiltered = inferLowerBody(localFiltered, adapted, raw.width, raw.height).frame
+            localFiltered = inferLowerBody(localFiltered, cal, raw.width, raw.height).frame
           }
         }
       }
@@ -1221,49 +1305,62 @@ export class MotionPartyApp {
       return
     }
 
-    const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, this.isSolo)
-    let p1 = this.filters.P1.update(tracks.P1, raw.captureMs)
+    // On VR Browse, use hysteresis (15 consecutive 2-pose frames) before switching LaneTracker into 2P split mode,
+    // so a 1-frame phantom background detection NEVER teleports or drops a centered player!
+    if (this.screen === 'vr-browse' && !this.isSolo) {
+      if (displayPoses.length >= 2) {
+        this.vrTwoPoseStreak = Math.min(20, this.vrTwoPoseStreak + 1)
+        if (this.vrTwoPoseStreak >= 15) this.vrUse2pTracking = true
+      } else {
+        this.vrTwoPoseStreak = Math.max(0, this.vrTwoPoseStreak - 1)
+        if (this.vrTwoPoseStreak === 0) this.vrUse2pTracking = false
+      }
+    } else {
+      this.vrTwoPoseStreak = 0
+      this.vrUse2pTracking = !this.isSolo
+    }
+    const effectiveSolo = this.isSolo || (this.screen === 'vr-browse' && !this.vrUse2pTracking)
+    const { tracks } = this.laneTracker.update(displayPoses, raw.captureMs, raw.width, raw.height, effectiveSolo)
+    // On VR Browse, show P1 immediately on frame 1 (never hide silhouette during 750ms lane-acquire while walking back!)
+    const p1Track =
+      this.screen === 'vr-browse' && tracks.P1 ? { ...tracks.P1, valid: true } : tracks.P1
+    let p1 = this.filters.P1.update(p1Track, raw.captureMs)
     let p2 = this.isPureSolo
       ? null
       : this.isSolo
         ? this.cpuPartner.sample(this.selectedGame, this.engine?.state ?? null, raw.captureMs, this.effectiveDifficulty)
         : this.filters.P2.update(tracks.P2, raw.captureMs)
 
-    // R3 Winning Pipeline: Anti-Teleport + tuned Auto-Scale + Small Room Lower-Body Inference + conditional Far-Room ROI
-    if (!this.synthetic && this.screen !== 'calibrate') {
+    // On VR Browse, ALWAYS use native full-frame video (no Dynamic ROI ping-pong, no AntiTeleport limb-freezing mid-walk).
+    if (this.screen === 'vr-browse') {
+      if (this.activeRoi && this.provider instanceof MediaPipePoseProvider) {
+        this.activeRoi = null
+        this.provider.setDynamicRoi(null)
+      }
+    } else if (this.activeRoi && this.screen !== 'play' && this.provider instanceof MediaPipePoseProvider) {
+      this.activeRoi = null
+      this.provider.setDynamicRoi(null)
+    }
+
+    // Stable Pipeline: Anti-Teleport + Small Room Lower-Body Inference with frozen, steady calibration.
+    // (Forward/backward runtime depth adaptation is isolated in calibration.ts and disabled for now.)
+    const useCalGuards = !this.synthetic && this.screen !== 'calibrate' && this.screen !== 'setup' && this.screen !== 'vr-browse'
+    if (useCalGuards) {
       if (this.calibrations.P1) {
         p1 = this.antiTeleport.P1.apply(p1, this.calibrations.P1, raw.captureMs)
-        const c1 = this.autoScale.P1.update(p1, this.calibrations.P1, this.settings.smallRoom, raw.captureMs)
-        this.calibrations.P1 = c1
         if (this.settings.smallRoom) {
-          p1 = inferLowerBody(p1, c1, raw.width, raw.height).frame
+          p1 = inferLowerBody(p1, this.calibrations.P1, raw.width, raw.height).frame
         }
       }
       if (p2 && !this.isSolo && this.calibrations.P2) {
         p2 = this.antiTeleport.P2.apply(p2, this.calibrations.P2, raw.captureMs)
-        const c2 = this.autoScale.P2.update(p2, this.calibrations.P2, this.settings.smallRoom, raw.captureMs)
-        this.calibrations.P2 = c2
         if (this.settings.smallRoom) {
-          p2 = inferLowerBody(p2, c2, raw.width, raw.height).frame
+          p2 = inferLowerBody(p2, this.calibrations.P2, raw.width, raw.height).frame
         }
       }
-      if (this.provider instanceof MediaPipePoseProvider) {
-        if (this.settings.cameraProfile === 'full-room' && this.isSolo) {
-          if (raw.poses.length === 0) {
-            this.roiEmptyStreak += 1
-            if (this.roiEmptyStreak >= 3) {
-              this.activeRoi = null
-              this.provider.setDynamicRoi(null)
-            }
-          } else {
-            this.roiEmptyStreak = 0
-            this.activeRoi = computeDynamicRoi(p1, raw.width, raw.height, this.activeRoi)
-            this.provider.setDynamicRoi(this.activeRoi)
-          }
-        } else if (this.activeRoi) {
-          this.activeRoi = null
-          this.provider.setDynamicRoi(null)
-        }
+      if (this.activeRoi && this.provider instanceof MediaPipePoseProvider) {
+        this.activeRoi = null
+        this.provider.setDynamicRoi(null)
       }
     }
 
@@ -1275,7 +1372,130 @@ export class MotionPartyApp {
   }
 
   private tickStage(now: number, dtMs: number) {
+    if (this.screen === 'vr-browse') {
+      const players = this.lastFrame?.players ?? { P1: null, P2: null }
+      const sw = this.vrSwipe.update(this.lastFrame, now, this.isSolo)
+      this.vrLastNav = sw
+
+      // Update 2-stage Switch Mode badge, live card-slide animation, and side arrow fills at 60 FPS
+      const heroCard = this.uiLayer.querySelector<HTMLElement>('[data-vr-card]')
+      const badge = this.uiLayer.querySelector<HTMLElement>('[data-vr-switch-badge]')
+      const prevBtn = this.uiLayer.querySelector<HTMLElement>('[data-act="vr-prev"]')
+      const nextBtn = this.uiLayer.querySelector<HTMLElement>('[data-act="vr-next"]')
+      const prevFill = this.uiLayer.querySelector<HTMLElement>('[data-vr-zone-fill="prev"]')
+      const nextFill = this.uiLayer.querySelector<HTMLElement>('[data-vr-zone-fill="next"]')
+
+      if (heroCard) {
+        heroCard.classList.toggle('switch-engaged', sw.mode === 'engaged')
+        heroCard.classList.toggle('switch-locked', sw.mode === 'locked')
+        if (sw.mode === 'engaged' && Math.abs(sw.slideProgress) > 0.01) {
+          const tx = Math.round(sw.slideProgress * 190)
+          const rot = (sw.slideProgress * 3.5).toFixed(2)
+          const op = (1 - Math.abs(sw.slideProgress) * 0.35).toFixed(2)
+          heroCard.style.transform = `translateX(${tx}px) rotate(${rot}deg)`
+          heroCard.style.opacity = op
+        } else {
+          heroCard.style.transform = ''
+          heroCard.style.opacity = ''
+        }
+      }
+      if (badge) {
+        const isPt = this.settings.language === 'pt'
+        badge.classList.toggle('engaged', sw.mode === 'engaged')
+        badge.classList.toggle('locked', sw.mode === 'locked')
+        badge.classList.toggle('warn', sw.warning === 'both-elbows')
+        if (sw.warning === 'both-elbows') {
+          badge.textContent = isPt
+            ? '⚠ Ambos os cotovelos em cima — baixa um braço para trocar'
+            : '⚠ Both elbows up — lower one arm to switch'
+        } else if (sw.mode === 'engaged') {
+          const pct = Math.round(sw.zoneProgress * 100)
+          badge.textContent =
+            sw.clutchHand === 'right'
+              ? isPt
+                ? `⇄ MÃO DIR. → SEGUINTE ▶ (${pct}%) · Abre a mão para fora ▶`
+                : `⇄ RIGHT ARM → NEXT ▶ (${pct}%) · Sweep hand outward ▶`
+              : isPt
+                ? `⇄ MÃO ESQ. → ANTERIOR ◀ (${pct}%) · Abre a mão para fora ◀`
+                : `⇄ LEFT ARM → PREV ◀ (${pct}%) · Sweep hand outward ◀`
+        } else if (sw.mode === 'locked') {
+          badge.textContent = isPt ? '✓ TROCADO · Recolhe a mão para trocar de novo' : '✓ SWITCHED · Pull hand back to switch again'
+        } else {
+          badge.textContent = isPt ? 'Levanta o cotovelo ao peito para iniciar troca' : 'Lift either elbow to chest level to enter Switch Mode'
+        }
+      }
+
+      prevBtn?.classList.toggle('hovered', sw.activeZone === 'prev')
+      nextBtn?.classList.toggle('hovered', sw.activeZone === 'next')
+      if (prevFill) prevFill.style.height = `${sw.activeZone === 'prev' ? Math.round(sw.zoneProgress * 100) : 0}%`
+      if (nextFill) nextFill.style.height = `${sw.activeZone === 'next' ? Math.round(sw.zoneProgress * 100) : 0}%`
+
+      // Render unobstructed, auto-framed Live Switch-Mode Silhouette PIP Mirror in bottom-right corner
+      if (this.lastFrame?.players.P1?.valid) {
+        this.vrLastValidFrame = { frame: this.lastFrame, atMs: now }
+      }
+      const pipFrame =
+        this.lastFrame?.players.P1?.valid
+          ? this.lastFrame
+          : this.vrLastValidFrame && now - this.vrLastValidFrame.atMs <= 400
+            ? this.vrLastValidFrame.frame
+            : null
+      const pipCanvas = this.uiLayer.querySelector<HTMLCanvasElement>('[data-vr-pip]')
+      if (pipCanvas) {
+        const pctx = pipCanvas.getContext('2d')
+        if (pctx) {
+          const pw = pipCanvas.width
+          const ph = pipCanvas.height
+          pctx.clearRect(0, 0, pw, ph)
+          pctx.fillStyle = '#060c1a'
+          pctx.fillRect(0, 0, pw, ph)
+          if (pipFrame?.players.P1?.valid) {
+            // Fixed, rock-steady framing inside the PIP box (no dynamic zooming/panning on shoulder shrugs!)
+            const prect = containRect(pw, ph, pipFrame.frameW, pipFrame.frameH)
+            drawVrSwitchSilhouette(pctx, prect, pipFrame, sw)
+          }
+        }
+      }
+
+      if (sw.swipe) {
+        this.audio.playSfx('good')
+        this.vrSwipeFlash = { dir: sw.swipe, untilMs: now + 380 }
+        this.stepVrGame(sw.swipe === 'next' ? 1 : -1)
+        return
+      }
+      if (this.camera.isActive || this.synthetic) {
+        // While Switch Mode is actively sliding a card, pause P1's Enter bar so side slides never misfire Enter Game
+        const readyPlayers = sw.mode === 'engaged' && sw.zoneProgress > 0.1 ? { P1: null, P2: players.P2 } : players
+        const rs = this.readiness.update(readyPlayers, now, this.isSolo)
+        const p1Bar = this.uiLayer.querySelector<HTMLElement>('[data-vr-bar="P1"]')
+        const p2Bar = this.uiLayer.querySelector<HTMLElement>('[data-vr-bar="P2"]')
+        if (p1Bar) p1Bar.style.width = `${Math.round(rs.lanes.P1.progress * 100)}%`
+        if (p2Bar) p2Bar.style.width = `${Math.round(rs.lanes.P2.progress * 100)}%`
+        if (rs.lanes.P1.latched && (this.isSolo || rs.lanes.P2.latched)) {
+          this.audio.playSfx('ready')
+          this.playMode = 'quick'
+          this.circuit = null
+          this.enterIntro('auto')
+        }
+      }
+      return
+    }
+
     if (this.screen === 'intro') {
+      // Silently calibrate from live frames while the game instructions are playing!
+      if (this.lastFrame && (this.introNext === 'auto' || this.introNext === 'ready')) {
+        const p1f = this.lastFrame.players.P1
+        const p2f = this.lastFrame.players.P2
+        if (!this.introAutoCalibrated && p1f?.valid && (this.isSolo || p2f?.valid)) {
+          this.calibrations.P1 = makeAutoCalibration('P1', this.frameW, this.frameH, p1f, this.isPureSolo, this.settings.smallRoom)
+          this.baseCalH.P1 = this.calibrations.P1.H
+          if (!this.isSolo) {
+            this.calibrations.P2 = makeAutoCalibration('P2', this.frameW, this.frameH, p2f, false, this.settings.smallRoom)
+            this.baseCalH.P2 = this.calibrations.P2.H
+          }
+          this.introAutoCalibrated = true
+        }
+      }
       const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
       const willPractice = this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key
       if (this.introWaitForHand) {
@@ -1465,6 +1685,10 @@ export class MotionPartyApp {
         } else if (this.isOnline) {
           this.audio.speak('Calibration complete!')
           this.go('online-lobby')
+        } else if (this.recalRestartMatch) {
+          this.recalRestartMatch = false
+          this.audio.speak('Calibration complete! Restarting match.')
+          this.startMatch()
         } else {
           this.enterReady(true)
         }
@@ -1484,8 +1708,6 @@ export class MotionPartyApp {
             return validateLaserPractice(pf, cal)
           case 'rhythm-strike':
             return validateRhythmPractice(pf, cal)
-          case 'pose-copycat':
-            return validateCopycatPractice(pf, cal)
           case 'puppet-volley':
             return validateVolleyPractice(pf, cal)
           case 'avatar-brawl':
@@ -1502,6 +1724,10 @@ export class MotionPartyApp {
             return validateMemoryPractice(pf, cal)
           case 'jump-tug':
             return validateTugPractice(pf, cal, this.effectiveLowImpact)
+          case 'cyber-hoverboard':
+            return validateDepthRushPractice(pf, cal)
+          case 'fruit-slice':
+            return validateFruitPractice(pf, cal)
         }
       }
       const lanesToCheck: readonly Lane[] = this.isSolo ? ['P1'] : LANES
@@ -1642,6 +1868,15 @@ export class MotionPartyApp {
       }
 
       const prevPhase = this.engine.phase
+      // Sync unified depth-adapted calibrations into the active match engine
+      if (this.engine.phase === 'playing') {
+        const engCals = (this.engine.config as { calibrations?: Record<Lane, Calibration> } | null)?.calibrations
+        if (engCals) {
+          if (this.calibrations.P1) engCals.P1 = this.calibrations.P1
+          if (!this.isSolo && this.calibrations.P2) engCals.P2 = this.calibrations.P2
+        }
+      }
+
       this.engine.stepWall(dtMs, trackingOk, {
         onEvent: (ev) => this.handleGameEvent(ev),
       })
@@ -1718,6 +1953,7 @@ export class MotionPartyApp {
   private renderCanvas(dtS: number) {
     const showStage =
       this.screen === 'setup' ||
+      this.screen === 'vr-browse' ||
       this.screen === 'calibrate' ||
       this.screen === 'practice' ||
       this.screen === 'intro' ||
@@ -1772,7 +2008,18 @@ export class MotionPartyApp {
       drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
       if (this.synthetic) {
         drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
-        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
+        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#84ff00', 0.85)
+      }
+    } else if (this.screen === 'vr-browse') {
+      // Keep the background clean on VR Browse — the dedicated bottom-right PIP mirror renders the crisp P1 silhouette.
+      if (this.vrLastNav) {
+        const flashActive = Boolean(this.vrSwipeFlash && clock.now() < this.vrSwipeFlash.untilMs)
+        drawVrHandArrows(
+          rc.ctx,
+          rect,
+          this.vrLastNav,
+          this.vrSwipeFlash ? { dir: this.vrSwipeFlash.dir, active: flashActive } : null,
+        )
       }
     } else if (this.screen === 'calibrate') {
       const activeLane = this.calQueue[0] ?? 'P1'
@@ -1792,14 +2039,14 @@ export class MotionPartyApp {
       })
       if (this.calStage === 'spot-lock' && !this.isSolo && !this.isOnline) {
         drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.9)
-        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.9)
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#84ff00', 0.9)
       } else {
-        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, activeLane, activeLane === 'P1' ? '#22e5ff' : '#ff8a1f', 0.9)
+        drawLiveSkeleton(rc.ctx, rect, this.lastFrame, activeLane, activeLane === 'P1' ? '#22e5ff' : '#84ff00', 0.9)
       }
     } else if (this.screen === 'practice') {
       drawSetupGuides(rc.ctx, rect, undefined, this.isSolo)
       drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.85)
-      if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.85)
+      if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#84ff00', 0.85)
       if (clock.now() - this.practiceEnteredMs >= 1500) {
         const rs = this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
         drawReadyOverlay(rc.ctx, rect, rs, `${GAMES[this.selectedGame].title} · PRACTICE`, this.isSolo)
@@ -1813,7 +2060,7 @@ export class MotionPartyApp {
       const rs: ReadyState = this.readiness.update(this.lastFrame?.players ?? { P1: null, P2: null }, clock.now(), this.isSolo)
       if (this.synthetic) {
         drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P1', '#22e5ff', 0.75)
-        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#ff8a1f', 0.75)
+        if (!this.isSolo) drawLiveSkeleton(rc.ctx, rect, this.lastFrame, 'P2', '#84ff00', 0.75)
       }
       drawReadyOverlay(rc.ctx, rect, rs, GAMES[this.selectedGame].title, this.isSolo)
     } else if (this.screen === 'play' && this.engine && this.calibrations.P1) {
@@ -1825,7 +2072,7 @@ export class MotionPartyApp {
         const res = this.arenaCelebrateResult
         const target = this.arenaWinnerTarget(res)
         const isPt = this.settings.language === 'pt'
-        const accent = target === 'left' ? '#22e5ff' : target === 'right' ? '#ff8a1f' : '#ffd84d'
+        const accent = target === 'left' ? '#22e5ff' : target === 'right' ? '#84ff00' : '#ffd84d'
         const banner = this.isPureSolo
           ? `🏆 ${isPt ? 'GRANDE JOGADA!' : 'GREAT RUN!'}`
           : res.winner === 'P1'
@@ -2098,6 +2345,9 @@ export class MotionPartyApp {
       case 'choose':
         this.renderChoose()
         break
+      case 'vr-browse':
+        this.renderVrBrowse()
+        break
       case 'online-lobby':
         this.renderOnlineLobby()
         break
@@ -2173,6 +2423,7 @@ export class MotionPartyApp {
                 : ''
             }
             <button class="btn btn-primary" data-autofocus data-act="quick">${t('quickPlay')}</button>
+            <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'}</button>
             <button class="btn btn-accent" data-act="circuit">${t('partyCircuit')}</button>
             <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
             <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);">🌐 ${t('onlineRoom')}</button>
@@ -2218,6 +2469,7 @@ export class MotionPartyApp {
       this.playMode = 'quick'
       this.go('choose')
     })
+    wrap.querySelector('[data-act="vr-browse"]')?.addEventListener('click', () => this.openVrBrowse())
     wrap.querySelector('[data-act="circuit"]')?.addEventListener('click', () => {
       this.playMode = 'circuit'
       this.go('choose')
@@ -2266,6 +2518,174 @@ export class MotionPartyApp {
     this.uiLayer.append(wrap)
   }
 
+  private openVrBrowse() {
+    this.playMode = 'quick'
+    this.circuit = null
+    this.vrSwipe.reset()
+    this.readiness.reset()
+    this.antiTeleport.P1.reset()
+    this.antiTeleport.P2.reset()
+    if (!this.camera.isActive && !this.synthetic) {
+      void this.startLiveCamera()
+    }
+    this.go('vr-browse')
+  }
+
+  private stepVrGame(delta: -1 | 1) {
+    const idx = GAME_ORDER.indexOf(this.selectedGame)
+    const nextIdx = (idx + delta + GAME_ORDER.length) % GAME_ORDER.length
+    this.selectedGame = GAME_ORDER[nextIdx]
+    this.readiness.reset()
+    this.renderUI()
+  }
+
+  private renderVrBrowse() {
+    const g = getGameMeta(this.selectedGame)
+    const idx = Math.max(0, GAME_ORDER.indexOf(this.selectedGame))
+    const isPt = this.settings.language === 'pt'
+    const now = clock.now()
+    const flashPrev = this.vrSwipeFlash?.dir === 'prev' && now < this.vrSwipeFlash.untilMs
+    const flashNext = this.vrSwipeFlash?.dir === 'next' && now < this.vrSwipeFlash.untilMs
+
+    const wrap = document.createElement('div')
+    wrap.className = 'vr-screen'
+    wrap.innerHTML = `
+      <div class="row-between" style="max-width:1040px;width:100%;margin:0 auto;">
+        <div class="row">
+          <span class="pill" style="border-color:#a855f7;color:#e9d5ff;">🥽 ${isPt ? 'NAVEGAÇÃO VR SEM TOQUE' : 'VR TOUCHLESS NAV'}</span>
+          <span class="pill" style="border-color:var(--p1);color:var(--p1);">🎮 ${isPt ? 'P1 CONTROLA' : 'P1 STEERS'}</span>
+          <span class="pill">${idx + 1} / ${GAME_ORDER.length} · ${g.key}</span>
+          <span style="color:var(--muted);font-size:13px;">${isPt ? 'Cotovelo ao peito → desliza ◀ ▶ · ✋ Mão alta para entrar' : 'Elbow to chest → slide ◀ ▶ · ✋ Raise hand high to enter'}</span>
+        </div>
+        <div class="row">
+          <div class="seg-group" role="group" aria-label="Players">
+            <button class="seg-btn" data-vr-p="1" aria-pressed="${this.playerCount === 1}">${t('players1')}</button>
+            <button class="seg-btn" data-vr-p="2" aria-pressed="${this.playerCount === 2}">${t('players2')}</button>
+          </div>
+          <button class="btn" data-act="vr-grid">${isPt ? 'Grelha' : 'Grid View'}</button>
+          <button class="btn" data-act="vr-home">${t('back')}</button>
+        </div>
+      </div>
+
+      <div class="vr-stage-row">
+        <button class="vr-arrow ${flashPrev ? 'flash' : ''}" data-act="vr-prev" aria-label="Previous game">
+          <div class="vr-arrow-fill" data-vr-zone-fill="prev"></div>
+          <span>◀</span>
+          <span class="vr-arrow-lbl">${isPt ? 'ANT.' : 'PREV'}</span>
+        </button>
+        <div class="vr-hero-card" data-vr-card>
+          <div class="vr-switch-badge" data-vr-switch-badge>${isPt ? 'Levanta o cotovelo ao peito para iniciar troca' : 'Lift either elbow to chest level to enter Switch Mode'}</div>
+          <div class="row-between">
+            <h1 class="display-title" style="margin:0;font-size:clamp(24px,3.2vw,38px);">${g.title}</h1>
+            <div class="row">
+              <span class="pill">${g.intensity}</span>
+              <span class="pill">${g.finish}</span>
+            </div>
+          </div>
+          <div class="vr-preview-box" data-vr-preview>${gameDiagramSvg(this.selectedGame)}</div>
+          <div style="font-size:16px;color:#e2e8f0;text-align:center;">
+            <strong>${g.action}</strong> — <span style="color:var(--muted);">${g.instruction}</span>
+          </div>
+          <div class="vr-hand-row">
+            <div class="vr-hand-pill">
+              <div class="row-between" style="font-size:13px;font-weight:900;color:var(--p1);">
+                <span>✋ P1 · ${isPt ? 'MÃO NO AR PARA ENTRAR' : 'HAND UP TO ENTER'}</span>
+              </div>
+              <div class="vr-hand-track"><div class="vr-hand-fill" data-vr-bar="P1"></div></div>
+            </div>
+            ${
+              this.isSolo
+                ? ''
+                : `<div class="vr-hand-pill p2">
+                    <div class="row-between" style="font-size:13px;font-weight:900;color:var(--p2);">
+                      <span>✋ P2 · ${isPt ? 'MÃO NO AR PARA ENTRAR' : 'HAND UP TO ENTER'}</span>
+                    </div>
+                    <div class="vr-hand-track"><div class="vr-hand-fill" data-vr-bar="P2"></div></div>
+                  </div>`
+            }
+          </div>
+          <div class="row" style="justify-content:center;">
+            <button class="btn btn-primary" data-autofocus data-act="vr-enter">▶ ${isPt ? 'Entrar no Jogo' : 'Enter Game'}</button>
+          </div>
+        </div>
+        <button class="vr-arrow ${flashNext ? 'flash' : ''}" data-act="vr-next" aria-label="Next game">
+          <div class="vr-arrow-fill" data-vr-zone-fill="next"></div>
+          <span>▶</span>
+          <span class="vr-arrow-lbl">${isPt ? 'SEG.' : 'NEXT'}</span>
+        </button>
+      </div>
+
+      <div class="vr-dots">
+        ${GAME_ORDER.map((id, i) => `<button class="vr-dot ${i === idx ? 'active' : ''}" data-vr-dot="${id}" aria-label="${getGameMeta(id).title}"></button>`).join('')}
+      </div>
+
+      <div class="vr-pip-mirror" aria-hidden="true">
+        <div class="vr-pip-label">
+          <span>P1 SILHOUETTE</span>
+          <span style="color:#ffd84d;">● ELBOW</span>
+          <span style="color:#22e5ff;">● WRIST</span>
+        </div>
+        <canvas data-vr-pip width="320" height="216"></canvas>
+      </div>
+    `
+
+    // Live animated game preview inside the full-page hero card
+    const previewEl = wrap.querySelector<HTMLElement>('[data-vr-preview]')
+    if (previewEl && !this.settings.reducedMotion) {
+      const canvas = document.createElement('canvas')
+      canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;'
+      previewEl.innerHTML = ''
+      previewEl.append(canvas)
+      this.hoverPreviewCanvas = canvas
+      const ctx = canvas.getContext('2d')
+      if (ctx) {
+        const t0 = performance.now()
+        const loop = () => {
+          if (this.hoverPreviewCanvas !== canvas) return
+          const r = previewEl.getBoundingClientRect()
+          const dpr = Math.min(window.devicePixelRatio || 1, 2)
+          const cw = Math.max(320, Math.round(r.width * dpr))
+          const ch = Math.max(180, Math.round(r.height * dpr))
+          if (canvas.width !== cw || canvas.height !== ch) {
+            canvas.width = cw
+            canvas.height = ch
+          }
+          ctx.save()
+          ctx.scale(dpr, dpr)
+          drawGamePreview(ctx, cw / dpr, ch / dpr, this.selectedGame, performance.now() - t0)
+          ctx.restore()
+          this.hoverPreviewRaf = requestAnimationFrame(loop)
+        }
+        this.hoverPreviewRaf = requestAnimationFrame(loop)
+      }
+    }
+
+    wrap.querySelector('[data-act="vr-prev"]')?.addEventListener('click', () => this.stepVrGame(-1))
+    wrap.querySelector('[data-act="vr-next"]')?.addEventListener('click', () => this.stepVrGame(1))
+    wrap.querySelector('[data-act="vr-enter"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.circuit = null
+      this.enterIntro('auto')
+    })
+    wrap.querySelector('[data-act="vr-grid"]')?.addEventListener('click', () => this.go('choose'))
+    wrap.querySelector('[data-act="vr-home"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelectorAll<HTMLElement>('[data-vr-p]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.playerCount = Number(b.dataset.vrP) as PlayerCount
+        this.readiness.reset()
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-vr-dot]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.selectedGame = b.dataset.vrDot as GameId
+        this.readiness.reset()
+        this.renderUI()
+      }),
+    )
+    this.uiLayer.append(wrap)
+  }
+
   private renderChoose() {
     const g = GAMES[this.selectedGame]
     const isCircuitConfig = this.playMode === 'circuit' || this.playMode === 'tournament'
@@ -2287,6 +2707,7 @@ export class MotionPartyApp {
                 : `Quick Play · ${g.title}`
           }</h1>
           <div class="row">
+            <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'}</button>
             <button class="btn" data-act="new-players">New Players</button>
             <button class="btn" data-act="back">Back</button>
           </div>
@@ -2411,17 +2832,21 @@ export class MotionPartyApp {
             ${
               circuitDurTooShort
                 ? `For ${this.circuitDurationMin} min, remove ${removeNeeded} ${removeNeeded === 1 ? 'game' : 'games'} (or pick at least ${minCircuitMinutes(selCount)} min).`
-                : this.hasCalibrations
-                  ? this.isSolo
-                    ? 'Player 1 calibrated.'
-                    : 'Both players calibrated.'
-                  : 'Camera setup & calibration next.'
+                : this.settings.language === 'pt'
+                  ? 'Calibração automática silenciosa durante as instruções — levanta a mão para começar!'
+                  : 'Silent auto-calibration runs during game instructions — raise your hand to start!'
             }
           </span>
           <button class="btn btn-primary" data-autofocus data-act="continue" ${isCircuitConfig && (selCount === 0 || circuitDurTooShort) ? 'disabled' : ''}>${
             this.playMode === 'tournament'
               ? 'Generate Bracket & Start Tournament'
-              : `Continue to ${this.camera.isActive || this.synthetic ? (this.hasCalibrations ? 'Practice' : 'Calibrate') : 'Camera Setup'}`
+              : this.playMode === 'circuit'
+                ? this.settings.language === 'pt'
+                  ? '▶ Iniciar Circuito'
+                  : '▶ Start Circuit'
+                : this.settings.language === 'pt'
+                  ? '▶ Iniciar Jogo'
+                  : '▶ Start Game'
           }</button>
         </div>
       </div>
@@ -2430,6 +2855,7 @@ export class MotionPartyApp {
       this.go(this.playMode === 'tournament' ? 'tournament-setup' : 'home')
     })
     wrap.querySelector('[data-act="choose-demo"]')?.addEventListener('click', () => this.enterIntro('choose'))
+    wrap.querySelector('[data-act="vr-browse"]')?.addEventListener('click', () => this.openVrBrowse())
     wrap.querySelector('[data-act="new-players"]')?.addEventListener('click', () => this.newPlayers())
     wrap.querySelectorAll<HTMLElement>('[data-pick]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -2528,16 +2954,8 @@ export class MotionPartyApp {
         if (chosen.length === 0) return
         this.circuit = createCircuit(this.settings.difficulty, this.settings.lowImpact, this.circuitDurationMin, this.circuitShuffle, undefined, chosen)
         this.selectedGame = this.circuit.games[0]
-        if (!this.camera.isActive && !this.synthetic) {
-          this.go('setup')
-          return
-        }
-        if (this.hasCalibrations) {
-          this.enterIntro('ready')
-          return
-        }
       }
-      // Show the animated How-to-Play intro immediately before setup/calibration!
+      // Enter game instructions immediately while silently activating camera + auto-calibrating!
       this.enterIntro('auto')
     })
     const chooseArt = wrap.querySelector<HTMLElement>('.game-card-art')
@@ -3145,28 +3563,43 @@ export class MotionPartyApp {
   }
 
   private renderIntro() {
-    const g = GAMES[this.selectedGame]
+    const g = getGameMeta(this.selectedGame)
     const waitHand = this.introWaitForHand
+    const isPt = this.settings.language === 'pt'
     const nextLabel = waitHand
-      ? 'Start Countdown Now'
+      ? isPt
+        ? '▶ Iniciar Jogo'
+        : '▶ Start Game'
       : this.introNext === 'ready'
-        ? 'Skip to Arena'
+        ? isPt
+          ? '▶ Iniciar Jogo'
+          : '▶ Start Game'
         : this.introNext === 'home'
           ? 'Done'
           : this.introNext === 'choose'
             ? 'Back to Game'
-            : !this.camera.isActive && !this.synthetic
-              ? 'Continue to Camera Setup'
-              : !this.hasCalibrations
-                ? 'Continue to Calibration'
-                : 'Start Countdown Now'
+            : this.cameraError
+              ? 'Camera Setup'
+              : isPt
+                ? '▶ Iniciar Jogo'
+                : '▶ Start Game'
     const overlay = document.createElement('div')
     overlay.className = 'stage-overlay'
     overlay.innerHTML = `
       <div></div>
       <div></div>
       <div class="stage-bottom-bar">
-        <span><strong>${g.title}</strong> — ${waitHand ? '✋ Raise your hand to start the countdown!' : 'Watch how to play…'}</span>
+        <span><strong>${g.title}</strong> — ${
+          waitHand
+            ? isPt
+              ? '✋ Levanta a mão para confirmar e começar!'
+              : '✋ Raise your hand to confirm & start!'
+            : this.cameraError
+              ? this.cameraError
+              : isPt
+                ? 'A ativar câmara e calibrar automaticamente…'
+                : 'Activating camera & auto-calibrating silently…'
+        }</span>
         ${this.introNext === 'home' ? '<button class="btn btn-primary" data-autofocus data-act="play-from-demo">Play This Game</button>' : ''}
         <button class="btn ${this.introNext === 'home' ? '' : 'btn-primary'}" ${this.introNext === 'home' ? '' : 'data-autofocus'} data-act="skip-intro">${nextLabel}</button>
         ${this.introNext === 'auto' ? '<button class="btn" data-act="back-intro">Back</button>' : ''}
@@ -3182,7 +3615,8 @@ export class MotionPartyApp {
         if (this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key) {
           this.enterPracticeOrReady()
         } else {
-          this.manualStartReady()
+          this.ensureAutoCalibrations()
+          this.startMatch()
         }
       } else {
         this.finishIntro()
@@ -3273,7 +3707,7 @@ export class MotionPartyApp {
                       ? `<button class="btn btn-primary" data-autofocus data-act="reacquire">Reconnect Camera & Resume</button>`
                       : `<button class="btn btn-primary" data-autofocus data-act="resume">Resume (3s countdown)</button>`
                   }
-                  <button class="btn" data-act="recal">Recalibrate</button>
+                  <button class="btn" data-act="recal">🎯 Recalibrate &amp; Restart</button>
                   <button class="btn" data-act="restart">Restart</button>
                   <button class="btn btn-danger" data-act="leave">Leave</button>
                 </div>`
@@ -3292,7 +3726,8 @@ export class MotionPartyApp {
       overlay.querySelector('[data-act="recal"]')?.addEventListener('click', () => {
         this.audio.stopMusic()
         this.engine = null
-        this.startCalibration()
+        this.recalRestartMatch = true
+        this.startCalibration(true)
       })
       overlay.querySelector('[data-act="restart"]')?.addEventListener('click', () => {
         this.confirmAction = 'restart'
@@ -3517,7 +3952,6 @@ export class MotionPartyApp {
       }
     })
     wrap.querySelector('[data-act="rematch"]')?.addEventListener('click', () => {
-      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
       this.enterReady()
     })
     const advanceCircuitNow = () => {
@@ -3601,7 +4035,6 @@ export class MotionPartyApp {
       this.enterReady()
     })
     wrap.querySelector('[data-act="online-rematch"]')?.addEventListener('click', () => {
-      if (this.selectedGame === 'pose-copycat') this.copycatSwapStarter = !this.copycatSwapStarter
       this.launchOnlineMatch()
     })
     wrap.querySelector('[data-act="online-lobby"]')?.addEventListener('click', () => {

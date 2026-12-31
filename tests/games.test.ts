@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { evaluateWallHold, poseWallGame, POSE_WALL_TUNING, replayCurrentWall, targetForLane, WALL_POSES } from '../src/games/pose-wall'
 import { barBoundaryBefore, buildRhythmChart, cueTargetPx, judgeRhythmError, rhythmStrikeGame } from '../src/games/rhythm-strike'
-import { poseCopycatGame, COPYCAT_TUNING } from '../src/games/pose-copycat'
 import { computeReturnVelocity, courtToDisplay, forecastBall, puppetVolleyGame, VOLLEY_TUNING } from '../src/games/puppet-volley'
 import { avatarBrawlGame, BRAWL_TUNING } from '../src/games/avatar-brawl'
 import { lavaCircleGame, LAVA_TUNING } from '../src/games/lava-circle'
@@ -10,6 +9,8 @@ import { bugSmashGame, BUG_TUNING } from '../src/games/bug-smash'
 import { skyJuggleGame } from '../src/games/sky-juggle'
 import { poseMemoryGame, MEMORY_TUNING } from '../src/games/pose-memory'
 import { jumpTugGame } from '../src/games/jump-tug'
+import { depthRushGame, DEPTH_RUSH_TUNING } from '../src/games/depth-rush'
+import { fruitSliceGame, FRUIT_TUNING } from '../src/games/fruit-slice'
 import { createTournament, getActiveMatch, recordTournamentGame } from '../src/core/tournament'
 import { fromLocal } from '../src/core/calibration'
 import { LaneTracker } from '../src/core/lanes'
@@ -174,38 +175,6 @@ describe('G3 · Rhythm Strike', () => {
     expect(st.bestSharedStreak).toBe(1)
     expect(st.sharedStreak).toBe(0) // Reset because P2 missed cue 1
     expect(barBoundaryBefore(5000, 100)).toBe(4800)
-  })
-})
-
-describe('G4 · Pose Copycat', () => {
-  it('A09: leader movement after lock does not change target; different follower height scores equally; 3 turns each', () => {
-    // P1 is taller (1.0), P2 is shorter (0.8) — 25% height difference
-    const cal = { P1: makeTestCalibration('P1', 1.0), P2: makeTestCalibration('P2', 0.8) }
-    let st = poseCopycatGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 33)
-    const f1 = new TrackFilter('P1')
-    const f2 = new TrackFilter('P2')
-
-    const starDesc = WALL_POSES[0].desc
-    let t = 0
-    // Phase 1: P1 holds star pose for 2.1 s to lock
-    for (let i = 0; i < 140 && st.phase === 'leader-hold'; i++) {
-      t += 16
-      const fr = frameFromActions(t, { action: 'star', descriptor: starDesc, scale: 1.0 }, { action: 'relaxed', scale: 0.8 }, f1, f2)
-      st = poseCopycatGame.tick(st, { frames: [fr] }, t, 16).state
-    }
-    expect(st.phase).toBe('follower-copy')
-    const frozenSnapshot = { ...st.lockedTarget }
-
-    // Phase 2: P1 immediately drops to relaxed (moves after lock!), P2 (different height) copies star
-    for (let i = 0; i < 270 && st.phase === 'follower-copy'; i++) {
-      t += 16
-      const fr = frameFromActions(t, { action: 'relaxed', scale: 1.0 }, { action: 'star', descriptor: starDesc, scale: 0.8 }, f1, f2)
-      st = poseCopycatGame.tick(st, { frames: [fr] }, t, 16).state
-    }
-    expect(st.lockedTarget).toEqual(frozenSnapshot)
-    expect(st.phase).toBe('feedback')
-    expect(st.scores.P2).toBeGreaterThanOrEqual(95)
-    expect(COPYCAT_TUNING.totalTurns).toBe(6) // 3 turns each
   })
 })
 
@@ -729,5 +698,105 @@ describe('G10–G13 & Tournament Mode', () => {
     tr = recordTournamentGame(tr, mkRes('P2'))
     expect(tr.champion).not.toBeNull()
     expect(getActiveMatch(tr)).toBeNull()
+  })
+
+  it('G14 Cyber Hoverboard: steers by leaning left/center/right, clears full-track hurdles by jumping, collects coins, and docks hearts on crash', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = depthRushGame.start({ variant: 'v3-hover', difficulty: 'standard', lowImpact: false, calibrations: cal }, 5)
+    // Inject a coin in lane -1 for P1, and a low-barrier in lane 0 for P2 right at collision depth
+    st.lanes.P1.entities = [{ id: 'c1', laneIdx: -1, kind: 'coin', z: 0.06, resolved: false }]
+    st.lanes.P2.entities = [{ id: 'b1', laneIdx: 0, kind: 'low-barrier', z: 0.06, resolved: false }]
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const leanLeftX = cal.P1.neutralHipX - 0.07 * cal.P1.H
+    const shY0 = cal.P1.neutralHipY - cal.P1.limbs.torso
+    let t = 0
+    for (let i = 0; i < 6; i++) {
+      t += 16
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { lShoulder: { x: leanLeftX - 40, y: shY0 }, rShoulder: { x: leanLeftX + 40, y: shY0 } } },
+        { action: 'relaxed' },
+        f1,
+        f2,
+      )
+      st = depthRushGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.laneIdx).toBe(-1)
+    expect(st.lanes.P1.coins).toBe(1)
+    expect(st.lanes.P1.lives).toBe(DEPTH_RUSH_TUNING.lives)
+    expect(st.lanes.P2.lives).toBe(DEPTH_RUSH_TUNING.lives - 1)
+
+    // V3 Cyber Hoverboard: lean left -> -1, upright -> 0, lean right -> +1 (even if feet are slightly off-center)
+    let stLean = depthRushGame.start({ variant: 'v3-hover', difficulty: 'standard', lowImpact: false, calibrations: cal }, 6)
+    const fLean = new TrackFilter('P1')
+    const fIdle = new TrackFilter('P2')
+    const shY = cal.P1.neutralHipY - cal.P1.limbs.torso
+    let tt = 0
+    const runLean = (offsetH: number) => {
+      const shX = cal.P1.neutralHipX + offsetH * cal.P1.H
+      for (let i = 0; i < 10; i++) {
+        tt += 16
+        const fr = frameFromActions(
+          tt,
+          { action: 'relaxed', override: { lShoulder: { x: shX - 40, y: shY }, rShoulder: { x: shX + 40, y: shY } } },
+          { action: 'relaxed' },
+          fLean,
+          fIdle,
+        )
+        stLean = depthRushGame.tick(stLean, { frames: [fr] }, tt, 16).state
+      }
+    }
+    runLean(-0.07)
+    expect(stLean.lanes.P1.laneIdx).toBe(-1)
+    runLean(0)
+    expect(stLean.lanes.P1.laneIdx).toBe(0)
+    runLean(0.07)
+    expect(stLean.lanes.P1.laneIdx).toBe(1)
+
+    // Full-track wide-jump hurdle hits a grounded player in ANY lane and is cleared by jumping
+    stLean.lanes.P1.entities = [{ id: 'wj1', laneIdx: 0, kind: 'wide-jump', z: 0.14, resolved: false }]
+    stLean.lanes.P2.entities = [{ id: 'wj2', laneIdx: 0, kind: 'wide-jump', z: 0.14, resolved: false }]
+    stLean.lanes.P1.lives = DEPTH_RUSH_TUNING.lives
+    stLean.lanes.P2.lives = DEPTH_RUSH_TUNING.lives
+    for (let i = 0; i < 12; i++) {
+      tt += 16
+      const fr = frameFromActions(tt, { action: 'jump' }, { action: 'relaxed' }, fLean, fIdle)
+      stLean = depthRushGame.tick(stLean, { frames: [fr] }, tt, 16).state
+    }
+    expect(stLean.lanes.P1.lives).toBe(DEPTH_RUSH_TUNING.lives)
+    expect(stLean.lanes.P2.lives).toBe(DEPTH_RUSH_TUNING.lives - 1)
+  })
+
+  it('G15 Fruit Slice: fast wrist swipe slices fruits into two halves and deducts points on bombs', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = fruitSliceGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 9)
+    // Put a watermelon at center for P1 and a bomb at center for P2
+    st.lanes.P1.items = [{ id: 'f1', kind: 'watermelon', u: 0, v: 0.72, vu: 0, vv: 0.1, rot: 0, vrot: 1, sliced: false }]
+    st.lanes.P2.items = [{ id: 'b1', kind: 'bomb', u: 0, v: 0.72, vu: 0, vv: 0.1, rot: 0, vrot: 1, sliced: false }]
+    st.lanes.P2.score = 50
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    const p1Y = fromLocal(cal.P1, 0, 0.72).y
+    const p2Y = fromLocal(cal.P2, 0, 0.72).y
+    // Swipe both players' right wrists across u = -0.25 -> +0.25
+    let t = 0
+    for (let i = 0; i < 8; i++) {
+      t += 16
+      const frac = -0.25 + (i / 7) * 0.5
+      const fr = frameFromActions(
+        t,
+        { action: 'relaxed', override: { rWrist: { x: cal.P1.neutralHipX + frac * cal.P1.H, y: p1Y } } },
+        { action: 'relaxed', override: { rWrist: { x: cal.P2.neutralHipX + frac * cal.P2.H, y: p2Y } } },
+        f1,
+        f2,
+      )
+      st = fruitSliceGame.tick(st, { frames: [fr] }, t, 16).state
+    }
+    expect(st.lanes.P1.fruitsSliced).toBe(1)
+    expect(st.lanes.P1.score).toBe(10)
+    expect(st.lanes.P1.halves.length).toBe(2)
+    expect(st.lanes.P2.bombsHit).toBe(1)
+    expect(st.lanes.P2.score).toBe(50 - FRUIT_TUNING.bombPenalty)
   })
 })

@@ -363,7 +363,7 @@ export const avatarBrawlGame: Game<BrawlState, GameInput, BrawlConfig, BrawlEven
           a.x = clamp(a.x + a.facing * BRAWL_TUNING.terrainClaimOnHit, BRAWL_TUNING.arenaMinX, BRAWL_TUNING.arenaMaxX)
         }
         const sparkX = (a.x + d.x) / 2
-        lastSpark = { x: sparkX, y: 3.4, color: atk.lane === 'P1' ? '#22e5ff' : '#ff8a1f', atMs: timeMs, blocked }
+        lastSpark = { x: sparkX, y: 3.4, color: atk.lane === 'P1' ? '#22e5ff' : '#84ff00', atMs: timeMs, blocked }
         events.push({ type: 'hit', attacker: atk.lane, defender: defLane, move: atk.move, damage: dmg, blocked, x: sparkX })
       }
     }

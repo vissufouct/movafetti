@@ -45,15 +45,6 @@ const PT_GAMES: Record<GameId, Partial<GameMeta>> = {
     lowImpactNote: 'Substitui pontapés por alvos de mão.',
     practicePrompt: 'Dá um soco no anel de treino quando fechar.',
   },
-  'pose-copycat': {
-    title: 'Imita a Pose',
-    action: 'Inventa e imita uma pose',
-    finish: 'Três rondas cada',
-    intensity: 'Light',
-    instruction: 'Faz uma pose. O teu parceiro tem 4 segundos para copiar.',
-    lowImpactNote: 'Avalia apenas braços e tronco, pés no chão.',
-    practicePrompt: 'Faz uma pose diferente com dois membros e segura.',
-  },
   'puppet-volley': {
     title: 'Vólei Virtual',
     action: 'Devolve a bola virtual',
@@ -125,6 +116,24 @@ const PT_GAMES: Record<GameId, Partial<GameMeta>> = {
     instruction: 'Salta rapidamente para empurrar a bandeira para o campo adversário!',
     lowImpactNote: 'Movimentos rápidos de braços acima da cabeça substituem saltos.',
     practicePrompt: 'Dá um salto rápido (ou ergue os braços em Baixo Impacto).',
+  },
+  'cyber-hoverboard': {
+    title: 'Hoverboard Cyber',
+    action: 'Pés fixos — inclina à esquerda/direita e salta no lugar!',
+    finish: '60 s ou 3 corações',
+    intensity: 'Moderate',
+    instruction: 'Fica no mesmo sítio! Inclina o tronco para a esquerda ou direita para mudar de faixa, salta barreiras largas, baixa-te nos portões e apanha rampas!',
+    lowImpactNote: 'Levanta as duas mãos para saltar barreiras.',
+    practicePrompt: 'Fica no lugar e inclina o tronco para a esquerda ou direita.',
+  },
+  'fruit-slice': {
+    title: 'Fatia Fruta',
+    action: 'Corta as frutas voadoras com as mãos e evita as bombas!',
+    finish: '45 s de cortes',
+    intensity: 'Moderate',
+    instruction: 'Passa as mãos depressa como lâminas neon para cortar as frutas ao meio e fazer combos, mas nunca toques nas bombas!',
+    lowImpactNote: 'Movimentos suaves com as mãos cortam as frutas facilmente.',
+    practicePrompt: 'Passa uma mão rapidamente pelo ecrã.',
   },
 }
 
@@ -420,7 +429,6 @@ export function getHowToPlayVoice(id: GameId): string {
     'pose-wall': 'Pose Wall! Match each incoming silhouette like Star, Overhead V, or Squat, and hold still until the wall passes!',
     'laser-dodge': 'Laser Dodge! Duck under high red beams, jump or step past low ones, and touch gold beams to counterattack!',
     'rhythm-strike': 'Rhythm Strike! Punch and kick each target ring right on the beat, clap on double rings, and duck under bars!',
-    'pose-copycat': 'Pose Copycat! Strike a bold pose to lock it in, then your partner has four seconds to copy your exact shape!',
     'puppet-volley': 'Puppet Volley! Bounce the balls over the net using your hands, knees, or feet — watch out as more balls join the rally!',
     'avatar-brawl': 'Avatar Brawl! Throw punches and kicks to charge forward and deal damage, or raise both hands to block incoming hits!',
     'lava-circle': 'Lava Circle! When the glowing lava ring appears beneath you, jump or step outside it first to score a point!',
@@ -429,12 +437,13 @@ export function getHowToPlayVoice(id: GameId): string {
     'sky-juggle': 'Sky Juggle! Keep as many falling balls in the air as possible using your hands, knees, or feet until time runs out!',
     'pose-memory': 'Pose Memory! Study the six poses on the card before it flips, then strike every pose you remember to score!',
     'jump-tug': 'Jump Tug! Jump rapidly to push the top rope flag into your opponent’s side before the timer hits zero!',
+    'cyber-hoverboard': 'Cyber Hoverboard! Stay in one spot — lean your body left or right to steer lanes, jump full-track hurdles, duck under gates, and launch off golden ramps!',
+    'fruit-slice': 'Fruit Slice! Swipe both hands fast like neon katanas to slice flying fruit in half and chain combos, but watch out for bombs!',
   }
   const pt: Record<GameId, string> = {
     'pose-wall': 'Parede de Poses! Encaixa o corpo em cada silhueta, como Estrela, V ao Alto ou Agachamento, e fica imóvel até a parede passar!',
     'laser-dodge': 'Desvia dos Lasers! Baixa-te nos lasers vermelhos altos, salta ou desvia dos baixos, e toca nos dourados para contra-atacar!',
     'rhythm-strike': 'Golpe no Ritmo! Dá socos e pontapés nos anéis no tempo certo da batida, bate palmas nos anéis duplos e baixa-te nas barras!',
-    'pose-copycat': 'Imita a Pose! Faz uma pose criativa para a bloquear, e o teu parceiro tem quatro segundos para copiar exatamente a mesma forma!',
     'puppet-volley': 'Vólei Virtual! Devolve as bolas por cima da rede com as mãos, joelhos ou pés — atenção que vão entrando mais bolas!',
     'avatar-brawl': 'Duelo de Avatares! Dá socos e pontapés para avançar e atacar, ou levanta as duas mãos para bloquear os golpes!',
     'lava-circle': 'Círculo de Lava! Quando o círculo de lava aparecer debaixo de ti, salta ou sai dele primeiro para ganhar ponto!',
@@ -443,6 +452,8 @@ export function getHowToPlayVoice(id: GameId): string {
     'sky-juggle': 'Malabarismo Aéreo! Mantém o máximo de bolas no ar usando mãos, joelhos ou pés até o tempo acabar!',
     'pose-memory': 'Memória de Poses! Memoriza as seis poses do cartão antes de virar e faz todas as que te lembrares para pontuar!',
     'jump-tug': 'Cabo de Saltos! Salta rapidamente para empurrar a bandeira da corda para o lado do adversário antes de acabar o tempo!',
+    'cyber-hoverboard': 'Hoverboard Cyber! Fica no mesmo sítio — inclina o tronco para a esquerda ou direita para mudar de faixa, salta as barreiras largas, baixa-te nos portões e apanha rampas douradas!',
+    'fruit-slice': 'Fatia Fruta! Passa as duas mãos depressa como lâminas neon para cortar as frutas ao meio e fazer combos, mas foge das bombas!',
   }
   return currentLang === 'pt' ? pt[id] : en[id]
 }

@@ -3,13 +3,14 @@ import { angleDiff, circularMean, roundHalfUp } from '../src/core/geometry'
 import { AR_POSE_OPTS, describe, reflect, similarity } from '../src/core/similarity'
 import { LaneTracker } from '../src/core/lanes'
 import { TrackFilter } from '../src/core/filter'
-import { Calibrator, evaluateSpotLock, safeguardProportion, STANDARD_PROPORTIONS, toLocal } from '../src/core/calibration'
+import { adaptCalibrationDepth, Calibrator, evaluateSpotLock, makeAutoCalibration, safeguardProportion, STANDARD_PROPORTIONS, toLocal } from '../src/core/calibration'
 import { standardDimsForHeight } from '../src/core/body'
 import { inferLowerBody } from '../src/core/lower-body-infer'
 import { analyzeWorldDepthAndTilt, AntiTeleportGuard, OneEuroTrackFilter } from '../src/core/accuracy-lab'
 import { evaluateMoveDetector, extractFeatureRow, summarizeClip } from '../src/core/rehearsal-features'
 import { getGameMeta, getLanguage, getUiStrings, setLanguage, t } from '../src/core/i18n'
 import { ReadinessController } from '../src/core/readiness'
+import { VrSwipeDetector } from '../src/core/vr-nav'
 import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
 import { toDisplayPose } from '../src/core/landmarks'
 import { buildSyntheticPose, SYNTH_H, SYNTH_W } from '../src/providers/synthetic'
@@ -204,7 +205,8 @@ suite('A12: Party Circuit scoring & idempotency', () => {
     const cAll = createCircuit('standard', false, 2, false) // 2 min is too low for 12 games -> clamped to >= 30s each
     expect(cAll.games.length).toBe(GAME_ORDER.length)
     expect(cAll.perGameMs).toBeGreaterThanOrEqual(30_000)
-    expect(cAll.totalDurationMin).toBe(6) // ceil(12 * 30 / 60) = 6 min
+    expect(cAll.perGameMs % 5000).toBe(0)
+    expect(cAll.totalDurationMin).toBe(Math.ceil(((cAll.perGameMs / 1000) * cAll.games.length) / 60))
     const sixGames = [...CIRCUIT_ORDER, 'avatar-brawl' as const]
     const c3 = createCircuit('standard', false, 3, false, 1, sixGames)
     expect(c3.perGameMs).toBe(30_000)
@@ -472,5 +474,158 @@ suite('Accuracy Lab engines ($0 local)', () => {
     const res = similarity(target, noShins, AR_POSE_OPTS)
     expect(res.valid).toBe(true)
     expect(res.score).toBe(100)
+  })
+
+  it('makeAutoCalibration builds instant calibration and adaptCalibrationDepth compensates forward/backward drift', () => {
+    const auto = makeAutoCalibration('P1', SYNTH_W, SYNTH_H, null, false, true)
+    expect(auto.H).toBeGreaterThan(250)
+    expect(auto.neutralHipX).toBeCloseTo(SYNTH_W * 0.25, 0)
+
+    // Simulate player stepping closer to camera (scale 1.18 -> larger torso) while upright
+    const f = new TrackFilter('P1')
+    const closerPose = buildSyntheticPose('P1', { action: 'relaxed', scale: 1.18, confidence: 0.95 })!
+    const pfCloser = f.update({ lane: 'P1', valid: true, joints: closerPose }, 100)
+    let cur = makeTestCalibration('P1', 1.0)
+    const startH = cur.H
+    for (let i = 0; i < 40; i++) {
+      cur = adaptCalibrationDepth(cur, pfCloser, 0.05, startH)
+    }
+    expect(cur.H).toBeGreaterThan(startH * 1.08)
+    expect(cur.H).toBeLessThanOrEqual(startH * 1.28)
+  })
+
+  it('VrSwipeDetector uses shoulder-anchored chest clutch (both hands, 220ms grace, zero idle triggers) -> live slide -> lock', () => {
+    const det = new VrSwipeDetector()
+    const f1 = new TrackFilter('P1')
+    // Synthetic P1 shoulders y≈210, shW≈110.
+    // Relaxed arm: elbow y≈335 (drop≈1.13× shW), wrist y≈415 (below elbow).
+    // Chest-level clutch: elbow y≈255 (drop≈0.41× shW <= 0.65), wrist y≈245 (above elbow).
+    const mkFrame = (
+      t: number,
+      p1LEl: { x: number; y: number },
+      p1LWr: { x: number; y: number },
+      p1REl: { x: number; y: number },
+      p1RWr: { x: number; y: number },
+    ): FrameInput => {
+      const p1 = buildSyntheticPose('P1', {
+        action: 'relaxed',
+        override: { lElbow: p1LEl, lWrist: p1LWr, rElbow: p1REl, rWrist: p1RWr },
+        scale: 1,
+        confidence: 0.95,
+      })!
+      // Prove zero hipY dependency: even with hips off-screen, chest-elbow clutch works cleanly!
+      p1.lHip = { x: 0, y: 0, confidence: 0 }
+      p1.rHip = { x: 0, y: 0, confidence: 0 }
+      return {
+        t,
+        frameW: SYNTH_W,
+        frameH: SYNTH_H,
+        players: { P1: f1.update({ lane: 'P1', valid: true, joints: p1 }, t), P2: null },
+      }
+    }
+
+    const elDownL = { x: 255, y: 335 }
+    const wrDownL = { x: 255, y: 415 }
+    const elDownR = { x: 385, y: 335 }
+    const wrDownR = { x: 385, y: 415 }
+
+    // 1. Standing relaxed with arms down -> NEVER engages even with wrist sway
+    for (let i = 0; i < 6; i++) {
+      const t = 50 + i * 32
+      const res = det.update(mkFrame(t, elDownL, wrDownL, elDownR, { x: 385 - i * 30, y: 415 }), t, true)
+      expect(res.mode).toBe('idle')
+      expect(res.swipe).toBeNull()
+    }
+
+    // 2. Lift RIGHT elbow + wrist to chest level -> engages Switch Mode
+    let engaged = false
+    for (let i = 0; i < 6; i++) {
+      const t = 300 + i * 32
+      const res = det.update(mkFrame(t, elDownL, wrDownL, { x: 400, y: 255 }, { x: 420, y: 245 }), t, true)
+      if (res.mode === 'engaged' && res.clutchHand === 'right') engaged = true
+    }
+    expect(engaged).toBe(true)
+
+    // 3. Brief 1-frame elbow dip (< 220ms grace) MUST NOT turn Switch Mode off or reset anchor!
+    const dipRes = det.update(mkFrame(520, elDownL, wrDownL, elDownR, { x: 415, y: 345 }), 520, true)
+    expect(dipRes.mode).toBe('engaged')
+
+    // 3b. Strict arm-to-side locking: moving RIGHT wrist INWARD (left) MUST NOT trigger 'prev'!
+    for (let i = 1; i <= 5; i++) {
+      const t = 540 + i * 20
+      const wrongDir = det.update(mkFrame(t, elDownL, wrDownL, { x: 400, y: 255 }, { x: 380 - i * 25, y: 245 }), t, true)
+      expect(wrongDir.swipe).toBeNull()
+      if (i >= 3) expect(wrongDir.zoneProgress).toBe(0)
+    }
+
+    // 4. Sweep right hand OUTWARD (right) -> completes 'next' cleanly with short sweep, then locks!
+    let sawNext = false
+    for (let i = 1; i <= 8; i++) {
+      const t = 660 + i * 32
+      const res = det.update(mkFrame(t, elDownL, wrDownL, { x: 400, y: 255 }, { x: 420 + i * 14, y: 245 }), t, true)
+      if (res.swipe === 'next') {
+        sawNext = true
+        expect(res.mode).toBe('locked')
+      }
+    }
+    expect(sawNext).toBe(true)
+
+    // 5. Keep RIGHT elbow UP, pull hand back inward -> re-arms 'engaged' automatically (zero reverse misfire) and allows a 2nd 'next'!
+    let rearmed = false
+    for (let i = 1; i <= 6; i++) {
+      const t = 960 + i * 32
+      const res = det.update(mkFrame(t, elDownL, wrDownL, { x: 400, y: 255 }, { x: 520 - i * 24, y: 245 }), t, true)
+      expect(res.swipe).toBeNull()
+      if (res.mode === 'engaged') rearmed = true
+    }
+    expect(rearmed).toBe(true)
+
+    let sawSecondNext = false
+    for (let i = 1; i <= 8; i++) {
+      const t = 1180 + i * 32
+      const res = det.update(mkFrame(t, elDownL, wrDownL, { x: 400, y: 255 }, { x: 390 + i * 16, y: 245 }), t, true)
+      if (res.swipe === 'next') sawSecondNext = true
+    }
+    expect(sawSecondNext).toBe(true)
+
+    // 6. Lower right elbow -> unlocks back to idle (after 220ms release grace)
+    let relMode = 'locked'
+    for (let i = 0; i < 12; i++) {
+      const t = 1480 + i * 32
+      relMode = det.update(mkFrame(t, elDownL, wrDownL, elDownR, wrDownR), t, true).mode
+    }
+    expect(relMode).toBe('idle')
+
+    // 7. LEFT elbow ONLY controls 'prev': moving left wrist inward/right must NOT trigger 'next', sweeping OUTWARD/left triggers 'prev'
+    for (let i = 0; i < 6; i++) {
+      const t = 1920 + i * 32
+      det.update(mkFrame(t, { x: 240, y: 255 }, { x: 220, y: 245 }, elDownR, wrDownR), t, true)
+    }
+    for (let i = 1; i <= 5; i++) {
+      const t = 2140 + i * 20
+      const wrongLeft = det.update(mkFrame(t, { x: 240, y: 255 }, { x: 240 + i * 25, y: 245 }, elDownR, wrDownR), t, true)
+      expect(wrongLeft.swipe).toBeNull()
+      if (i >= 3) expect(wrongLeft.zoneProgress).toBe(0)
+    }
+    let sawPrev = false
+    for (let i = 1; i <= 10; i++) {
+      const t = 2280 + i * 32
+      const res = det.update(mkFrame(t, { x: 240, y: 255 }, { x: 220 - i * 14, y: 245 }, elDownR, wrDownR), t, true)
+      if (res.swipe === 'prev') sawPrev = true
+    }
+    expect(sawPrev).toBe(true)
+
+    // 8. Lifting BOTH elbows simultaneously immediately disables Switch Mode and emits 'both-elbows' warning
+    let sawBothWarning = false
+    for (let i = 0; i < 6; i++) {
+      const t = 2700 + i * 32
+      const bothRes = det.update(mkFrame(t, { x: 240, y: 255 }, { x: 220, y: 245 }, { x: 400, y: 255 }, { x: 420, y: 245 }), t, true)
+      expect(bothRes.swipe).toBeNull()
+      if (bothRes.warning === 'both-elbows') {
+        sawBothWarning = true
+        expect(bothRes.mode).toBe('idle')
+      }
+    }
+    expect(sawBothWarning).toBe(true)
   })
 })

@@ -12,7 +12,7 @@ export const LANE_TUNING = {
   maxJump: 0.2,
   /** After this long without a matching torso the lane must be re-acquired. */
   lostMs: 1000,
-  torsoConfidence: 0.5,
+  torsoConfidence: 0.48,
   /** Torsos closer than this (fraction of width) are treated as one duplicate detection. */
   duplicate: 0.04,
 }
@@ -59,17 +59,15 @@ const fresh = (): Internal => ({
 
 function torsoOf(p: DisplayPose, minConf: number): Vec | null {
   const ok = (n: JointName) => p[n].confidence >= minConf
-  const hips = ok('lHip') && ok('rHip') ? mid(p.lHip, p.rHip) : null
   const sh = ok('lShoulder') && ok('rShoulder') ? mid(p.lShoulder, p.rShoulder) : null
-  // Hip midpoint is primary; the shoulder midpoint corroborates it. If they
-  // disagree wildly (detector glitch) prefer the shoulders only when hips are absent.
-  if (hips && sh) {
-    const dx = Math.abs(hips.x - sh.x)
-    const dy = Math.abs(hips.y - sh.y)
-    if (dx > dy * 1.5 + 1) return sh // implausible torso (horizontal): trust shoulders
-    return hips
+  const hips = ok('lHip') && ok('rHip') ? mid(p.lHip, p.rHip) : null
+  // Reject phantom/ghost detections that don't have at least 2 real upper-body/torso joints with sane span
+  if (sh) {
+    const shW = Math.hypot(p.rShoulder.x - p.lShoulder.x, p.rShoulder.y - p.lShoulder.y)
+    if (shW < 12) return null
+    return sh
   }
-  return hips ?? sh
+  return hips
 }
 
 /**
