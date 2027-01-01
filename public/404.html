@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MOVAFETTI</title>
+    <script>
+      // Preserve deep-linked subpaths (e.g. /telemetry, /camera, /simulator) on GitHub Pages
+      sessionStorage.setItem('movafetti_spa_redirect', location.pathname + location.search + location.hash)
+      var base = location.pathname.replace(/\/(telemetry|camera|train|simulator)\/?$/, '/')
+      location.replace(base || '/')
+    </script>
+  </head>
+  <body></body>
+</html>

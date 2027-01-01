@@ -36,6 +36,7 @@ import {
 } from '../core/session'
 import { HighScoreStore, isLowerScoreBetter, requiresOpponent } from '../core/highscores'
 import { downloadTelemetryJson, RandomLoopTelemetry } from '../core/telemetry'
+import { AppTelemetryCollector, type TelemetryPlayMode } from '../core/app-telemetry'
 import {
   createTournament,
   getActiveMatch,
@@ -204,6 +205,8 @@ export class MotionPartyApp {
   private endlessStandings: Record<Lane, number> = { P1: 0, P2: 0 }
   private endlessRecordedMatchId: string | null = null
   private endlessTelemetry: RandomLoopTelemetry | null = null
+  private appTelemetry: AppTelemetryCollector
+  private appTelemetryFlushTimer: number | null = null
   private lastManualStartUsed = false
   private tournament: TournamentState | null = null
   private tournamentNames: string[] = []
@@ -383,8 +386,40 @@ export class MotionPartyApp {
 
     this.renderTopStrip()
     this.renderUI()
+    this.appTelemetry = new AppTelemetryCollector({
+      language: this.settings.language,
+      viewport: {
+        w: typeof window !== 'undefined' ? window.innerWidth : SYNTH_W,
+        h: typeof window !== 'undefined' ? window.innerHeight : SYNTH_H,
+        dpr: typeof window !== 'undefined' ? Number((window.devicePixelRatio || 1).toFixed(2)) : 1,
+      },
+    })
+    this.appTelemetry.enterScreen(this.screen)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onTelemetryVisibility)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', this.onTelemetryPageHide)
+      this.appTelemetryFlushTimer = window.setInterval(() => this.appTelemetry.flush(), 15_000)
+    }
     this.startLoop()
     this.idleCheckTimer = window.setInterval(() => this.checkIdleCamera(), 1000)
+  }
+
+  private onTelemetryVisibility = () => {
+    if (document.visibilityState === 'hidden') this.appTelemetry.flush()
+  }
+
+  private onTelemetryPageHide = () => {
+    this.appTelemetry.flush()
+  }
+
+  private currentTelemetryMode(): TelemetryPlayMode {
+    if (this.isOnline) return 'online'
+    if (this.endlessLoop) return 'random-loop'
+    if (this.playMode === 'circuit') return 'circuit'
+    if (this.playMode === 'tournament') return 'tournament'
+    return 'quick'
   }
 
   private applySettingsClasses() {
@@ -690,6 +725,7 @@ export class MotionPartyApp {
       downloadTelemetryJson(this.endlessTelemetry.buildReport())
     }
     this.endlessTelemetry = null
+    this.appTelemetry.abortActiveMatch()
     this.audio.stopMusic()
     this.stopCameraOnly()
     this.engine?.clearBuffers()
@@ -795,6 +831,9 @@ export class MotionPartyApp {
       this.audio.stopSpeaking()
     }
     if (this.screen === 'play' && next !== 'play') {
+      if (this.engine && this.engine.phase !== 'finished') {
+        this.appTelemetry.abortActiveMatch()
+      }
       this.arenaCelebrateUntilMs = null
       this.arenaCelebrateResult = null
     }
@@ -802,6 +841,7 @@ export class MotionPartyApp {
     if (next === 'home') this.endlessLoop = false
     if (next !== 'settings' && next !== 'how-to-play') this.prevScreen = this.screen
     this.screen = next
+    this.appTelemetry.enterScreen(next)
     this.confirmAction = null
     this.lastActivityMs = Date.now()
     this.renderTopStrip()
@@ -811,6 +851,8 @@ export class MotionPartyApp {
   private openSettings() {
     this.prevScreen = this.screen
     this.screen = 'settings'
+    this.appTelemetry.enterScreen('settings')
+    this.renderTopStrip()
     this.renderUI()
   }
 
@@ -847,6 +889,7 @@ export class MotionPartyApp {
   private setPlayerCount(count: PlayerCount) {
     if (this.playerCount === count) return
     this.playerCount = count
+    this.appTelemetry.recordChoice('player_count_change', count === 2 ? '2p' : this.soloMode === 'cpu' ? '1p-cpu' : '1p-solo')
     this.calibrations = {}
     this.laneTracker.reset()
     this.filters.P1.reset()
@@ -1298,15 +1341,28 @@ export class MotionPartyApp {
     }
 
     this.engine = eng
+    const introDurSec = Math.max(0, (clock.now() - this.introStartMs) / 1000)
     if (this.endlessLoop && this.endlessTelemetry) {
       this.endlessTelemetry.updateCameraFrame(this.frameW, this.frameH)
       this.endlessTelemetry.beginMatch(
         this.selectedGame,
-        Math.max(0, (clock.now() - this.introStartMs) / 1000),
+        introDurSec,
         this.lastManualStartUsed,
         this.calibrations,
       )
     }
+    this.appTelemetry.beginMatch({
+      matchId: this.currentMatchId,
+      mode: this.currentTelemetryMode(),
+      gameId: this.selectedGame,
+      difficulty: diff,
+      playerCount: this.playerCount,
+      soloMode: this.soloMode,
+      lowImpact,
+      introDurationSec: introDurSec,
+      manualStartUsed: this.lastManualStartUsed,
+      calibrations: cals,
+    })
     this.lastManualStartUsed = false
     this.audio.playSfx('go')
     if (this.selectedGame !== 'rhythm-strike') {
@@ -2094,21 +2150,33 @@ export class MotionPartyApp {
         onEvent: (ev) => this.handleGameEvent(ev),
       })
 
-      if (this.endlessLoop && this.endlessTelemetry && this.engine.phase === 'playing') {
+      if (this.engine.phase === 'playing') {
         const pst = this.provider?.status()
         const diag = this.engine.diagnosticsSnapshot
-        this.endlessTelemetry.sampleTick({
-          nowMs: now,
+        const poseAgeMs = this.lastSampleMs > 0 ? Math.max(0, now - this.lastSampleMs) : 0
+        this.appTelemetry.samplePlayFrame(now, this.lastFrame, this.calibrations, {
           renderFps: this.renderFps,
           poseHz: pst?.poseHz ?? 0,
           inferenceMs: pst?.inferenceMs ?? 0,
-          poseAgeMs: this.lastSampleMs > 0 ? Math.max(0, now - this.lastSampleMs) : 0,
-          p1Valid: Boolean(this.lastFrame?.players.P1?.valid),
-          p2Valid: Boolean(this.lastFrame?.players.P2?.valid),
+          poseAgeMs,
           droppedSamples: diag.droppedSamples,
           qualityTier: this.qualityTier,
           pauseReasons: diag.pauseReasons,
         })
+        if (this.endlessLoop && this.endlessTelemetry) {
+          this.endlessTelemetry.sampleTick({
+            nowMs: now,
+            renderFps: this.renderFps,
+            poseHz: pst?.poseHz ?? 0,
+            inferenceMs: pst?.inferenceMs ?? 0,
+            poseAgeMs,
+            p1Valid: Boolean(this.lastFrame?.players.P1?.valid),
+            p2Valid: Boolean(this.lastFrame?.players.P2?.valid),
+            droppedSamples: diag.droppedSamples,
+            qualityTier: this.qualityTier,
+            pauseReasons: diag.pauseReasons,
+          })
+        }
       }
 
       // Resume music / percussion track when countdown finishes
@@ -2125,6 +2193,7 @@ export class MotionPartyApp {
 
       if (this.engine.phase === 'finished' && this.engine.result) {
         this.lastResult = this.engine.result
+        this.appTelemetry.recordMatchResult(this.engine.result)
         if (this.isPureSolo && this.lastSoloRecordedMatchId !== this.currentMatchId) {
           this.lastSoloRecordedMatchId = this.currentMatchId
           this.lastSoloBest = this.highScores.record(this.selectedGame, this.engine.result.scores.P1)
@@ -2353,6 +2422,12 @@ export class MotionPartyApp {
       parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>${t('cameraOn')}</span>`)
       parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="${t('stopCamera')}">${t('stopCamera')}</button>`)
     }
+    if (this.screen === 'home') {
+      const camLabel = camOn ? t('cameraSetup') : t('enableCamera')
+      parts.push(
+        `<button class="icon-btn" data-top="camera-setup" aria-label="${camLabel}" title="${camLabel}" style="opacity:0.85;">📷 ${camLabel}</button>`,
+      )
+    }
     if (this.endlessLoop) {
       const lbl = this.settings.language === 'pt' ? `🔀 CICLO #${this.endlessGamesPlayed + 1}` : `🔀 LOOP #${this.endlessGamesPlayed + 1}`
       parts.push(`<span class="badge" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.16);">${lbl}</span>`)
@@ -2363,11 +2438,18 @@ export class MotionPartyApp {
     parts.push(
       `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${this.settings.muted ? 'Unmute audio' : 'Mute audio'}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
     )
+    if (this.screen === 'home') {
+      parts.push(
+        `<button class="icon-btn" data-top="settings" aria-label="${t('settings')}" title="${t('settings')}">⚙ ${t('settings')}</button>`,
+      )
+    }
     if (this.screen === 'play') {
       parts.push(`<button class="icon-btn" data-top="pause" aria-label="Pause match">⏸ Pause</button>`)
     }
     this.topStrip.innerHTML = parts.join('')
     this.topStrip.querySelector('[data-top="stop-cam"]')?.addEventListener('click', () => this.stopCameraOnly())
+    this.topStrip.querySelector('[data-top="camera-setup"]')?.addEventListener('click', () => this.go('setup'))
+    this.topStrip.querySelector('[data-top="settings"]')?.addEventListener('click', () => this.openSettings())
     this.topStrip.querySelector('[data-top="lang"]')?.addEventListener('click', () => {
       this.settingsStore.update({ language: this.settings.language === 'en' ? 'pt' : 'en' })
     })
@@ -2749,6 +2831,7 @@ export class MotionPartyApp {
     wrap.querySelectorAll<HTMLElement>('[data-impact-filter]').forEach((b) =>
       b.addEventListener('click', () => {
         this.gameImpactFilter = b.dataset.impactFilter as 'all' | 'high' | 'moderate'
+        this.appTelemetry.recordChoice('impact_filter', this.gameImpactFilter, { screen: this.screen })
         this.renderUI()
       }),
     )
@@ -2776,32 +2859,13 @@ export class MotionPartyApp {
             <p style="margin:0;">${ui.subtitle}</p>
           </div>
           <div class="nav-actions">
-            <div class="seg-group" role="group" aria-label="Number of players">
-              <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">${t('players1')}</button>
-              <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">${t('players2')}</button>
-            </div>
-            ${
-              this.playerCount === 1
-                ? `<div class="seg-group" role="group" aria-label="Solo play style">
-                    <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">${t('pureSolo')}</button>
-                    <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">${t('vsComputer')}</button>
-                  </div>`
-                : ''
-            }
-            <button class="btn btn-primary" data-autofocus data-act="quick">${t('quickPlay')}</button>
-            <button class="btn" data-act="random-loop" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${this.settings.language === 'pt' ? 'Ciclo Aleatório' : 'Random Loop'}</button>
-            <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'}</button>
+            <button class="btn" data-autofocus data-act="random-loop" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${this.settings.language === 'pt' ? 'Ciclo Aleatório' : 'Random Loop'}</button>
             <button class="btn btn-accent" data-act="circuit">${t('partyCircuit')}</button>
             <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
-            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);">🌐 ${t('onlineRoom')}</button>
+            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);gap:6px;">🌐 ${t('onlineRoom')} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:var(--p1);color:var(--p1);opacity:0.9;">Experimental</span></button>
+            <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;gap:6px;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:#a855f7;color:#e9d5ff;opacity:0.9;">Experimental</span></button>
             <button class="btn" data-act="how">${t('howToPlay')}</button>
-            <button class="btn" data-act="settings">${t('settings')}</button>
           </div>
-        </div>
-
-        <div class="privacy-banner">
-          <span><strong>100% On-Device Privacy:</strong> ${ui.privacyNotice}</span>
-          <button class="btn" data-act="camera-setup">${this.camera.isActive ? t('cameraSetup') : t('enableCamera')}</button>
         </div>
 
         <div class="row-between" style="margin:0 0 12px;flex-wrap:wrap;gap:10px;">
@@ -2825,53 +2889,45 @@ export class MotionPartyApp {
             </div>`
           }).join('')}
         </div>
+
+        <footer class="privacy-banner" style="margin-top:20px;margin-bottom:0;">
+          <span><strong>100% On-Device Privacy:</strong> ${ui.privacyNotice}</span>
+        </footer>
       </div>
     `
     this.bindImpactFilterBar(wrap)
-    wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
-      b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
-    )
-    wrap.querySelectorAll<HTMLElement>('[data-solo-mode]').forEach((b) =>
-      b.addEventListener('click', () => {
-        this.soloMode = b.dataset.soloMode as SoloMode
-        this.renderUI()
-      }),
-    )
-    wrap.querySelector('[data-act="quick"]')?.addEventListener('click', () => {
-      this.endlessLoop = false
-      this.chooseFocusedSingle = false
-      this.playMode = 'quick'
-      this.go('choose')
-    })
     wrap.querySelector('[data-act="random-loop"]')?.addEventListener('click', () => {
       this.playMode = 'quick'
       this.circuit = null
+      this.appTelemetry.recordChoice('mode_select', 'random-loop')
       this.go('random-loop-setup')
     })
     wrap.querySelector('[data-act="vr-browse"]')?.addEventListener('click', () => {
       this.endlessLoop = false
+      this.appTelemetry.recordChoice('mode_select', 'vr-browse')
       this.openVrBrowse()
     })
     wrap.querySelector('[data-act="circuit"]')?.addEventListener('click', () => {
       this.endlessLoop = false
       this.playMode = 'circuit'
+      this.appTelemetry.recordChoice('mode_select', 'circuit')
       this.go('choose')
     })
     wrap.querySelector('[data-act="tournament"]')?.addEventListener('click', () => {
       this.endlessLoop = false
       this.playMode = 'tournament'
       this.playerCount = 2
+      this.appTelemetry.recordChoice('mode_select', 'tournament')
       this.go('tournament-setup')
     })
     wrap.querySelector('[data-act="online"]')?.addEventListener('click', () => {
       this.endlessLoop = false
       this.playMode = 'quick'
       this.playerCount = 2
+      this.appTelemetry.recordChoice('mode_select', 'online')
       this.go('online-lobby')
     })
     wrap.querySelector('[data-act="how"]')?.addEventListener('click', () => this.go('how-to-play'))
-    wrap.querySelector('[data-act="settings"]')?.addEventListener('click', () => this.openSettings())
-    wrap.querySelector('[data-act="camera-setup"]')?.addEventListener('click', () => this.go('setup'))
     wrap.querySelectorAll<HTMLElement>('[data-game]').forEach((card) => {
       const gameId = card.dataset.game as GameId
       const openGame = () => {
@@ -2879,6 +2935,7 @@ export class MotionPartyApp {
         this.chooseFocusedSingle = true
         this.playMode = 'quick'
         this.selectedGame = gameId
+        this.appTelemetry.recordChoice('game_select', gameId, { source: 'home' })
         this.go('choose')
       }
       card.addEventListener('click', (e) => {
@@ -5064,7 +5121,7 @@ export class MotionPartyApp {
           </div>
           <div class="row-between">
             <label class="toggle-label"><input type="checkbox" data-set="diagnostics" ${s.diagnostics ? 'checked' : ''} /> Developer Diagnostics Overlay</label>
-            <button class="btn btn-danger" data-act="reset-settings">Reset Settings</button>
+            <div class="row" style="gap:8px;flex-wrap:wrap;"><a class="btn" href="./telemetry" style="border-color:var(--p2);color:var(--p2);">📊 Telemetry</a><button class="btn btn-danger" data-act="reset-settings">Reset Settings</button></div>
           </div>
         </div>
       </div>
@@ -5072,7 +5129,9 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go(this.prevScreen || 'home'))
     wrap.querySelectorAll<HTMLElement>('[data-set-lang]').forEach((b) =>
       b.addEventListener('click', () => {
-        this.settingsStore.update({ language: b.dataset.setLang as Language })
+        const lang = b.dataset.setLang as Language
+        this.settingsStore.update({ language: lang })
+        this.appTelemetry.recordChoice('language_change', lang)
       }),
     )
     wrap.querySelectorAll<HTMLElement>('[data-set-profile]').forEach((b) =>
@@ -5956,7 +6015,15 @@ export class MotionPartyApp {
     this.clearCircuitAutoNext()
     if (this.rafId !== null) cancelAnimationFrame(this.rafId)
     if (this.idleCheckTimer !== null) clearInterval(this.idleCheckTimer)
+    if (this.appTelemetryFlushTimer !== null) clearInterval(this.appTelemetryFlushTimer)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onTelemetryVisibility)
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.onTelemetryPageHide)
+    }
     this.endSession()
+    this.appTelemetry.dispose()
     this.audio.dispose()
   }
 }
