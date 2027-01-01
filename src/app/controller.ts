@@ -2429,7 +2429,7 @@ export class MotionPartyApp {
         ? 'Abrir configuração da câmara e testar enquadramento'
         : 'Open camera setup and check room framing'
       parts.push(
-        `<button class="icon-btn" data-top="camera-setup" aria-label="${camLabel}" title="${camTip}" data-tooltip="${camTip}" style="opacity:0.85;">📷 ${camLabel}</button>`,
+        `<button class="icon-btn" data-top="camera-setup" aria-label="${camLabel}" data-tooltip="${camTip}" style="opacity:0.85;">📷 ${camLabel}</button>`,
       )
     }
     if (this.endlessLoop) {
@@ -2438,18 +2438,18 @@ export class MotionPartyApp {
     }
     const langTip = isPt ? 'Mudar idioma (English / Português)' : 'Switch language (English / Português)'
     parts.push(
-      `<button class="icon-btn" data-top="lang" aria-label="${langTip}" title="${langTip}" data-tooltip="${langTip}">🌐 ${this.settings.language.toUpperCase()}</button>`,
+      `<button class="icon-btn" data-top="lang" aria-label="${langTip}" data-tooltip="${langTip}">🌐 ${this.settings.language.toUpperCase()}</button>`,
     )
     const muteTip = this.settings.muted
       ? isPt ? 'Reativar som e música' : 'Unmute sound effects & music'
       : isPt ? 'Silenciar som e música' : 'Mute sound effects & music'
     parts.push(
-      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${muteTip}" title="${muteTip}" data-tooltip="${muteTip}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
+      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${muteTip}" data-tooltip="${muteTip}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
     )
     if (this.screen === 'home') {
       const setTip = isPt ? 'Dificuldade, áudio, câmara e acessibilidade' : 'Difficulty, audio, camera & accessibility settings'
       parts.push(
-        `<button class="icon-btn" data-top="settings" aria-label="${t('settings')}" title="${setTip}" data-tooltip="${setTip}">⚙ ${t('settings')}</button>`,
+        `<button class="icon-btn" data-top="settings" aria-label="${t('settings')}" data-tooltip="${setTip}">⚙ ${t('settings')}</button>`,
       )
     }
     if (this.screen === 'play') {
@@ -2831,9 +2831,9 @@ export class MotionPartyApp {
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
         <span style="font-size:13px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;">${isPt ? 'Impacto:' : 'Impact:'}</span>
         <div class="seg-group" role="group" aria-label="${isPt ? 'Filtro de impacto' : 'Impact filter'}">
-          <button class="seg-btn" type="button" data-impact-filter="all" aria-pressed="${this.gameImpactFilter === 'all'}" title="${tipAll}" data-tooltip="${tipAll}">${isPt ? 'Todos' : 'All'} (${allCount})</button>
-          <button class="seg-btn" type="button" data-impact-filter="high" aria-pressed="${this.gameImpactFilter === 'high'}" title="${tipHigh}" data-tooltip="${tipHigh}">🔥 ${isPt ? 'Alto' : 'High'} (${highCount})</button>
-          <button class="seg-btn" type="button" data-impact-filter="moderate" aria-pressed="${this.gameImpactFilter === 'moderate'}" title="${tipMod}" data-tooltip="${tipMod}">⚡ ${isPt ? 'Moderado' : 'Moderate'} (${modCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="all" aria-pressed="${this.gameImpactFilter === 'all'}" data-tooltip="${tipAll}">${isPt ? 'Todos' : 'All'} (${allCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="high" aria-pressed="${this.gameImpactFilter === 'high'}" data-tooltip="${tipHigh}">🔥 ${isPt ? 'Alto' : 'High'} (${highCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="moderate" aria-pressed="${this.gameImpactFilter === 'moderate'}" data-tooltip="${tipMod}">⚡ ${isPt ? 'Moderado' : 'Moderate'} (${modCount})</button>
         </div>
       </div>
     `
@@ -2892,12 +2892,12 @@ export class MotionPartyApp {
             <p style="margin:0;">${ui.subtitle}</p>
           </div>
           <div class="nav-actions">
-            <button class="btn" data-autofocus data-act="random-loop" title="${tips.randomLoop}" data-tooltip="${tips.randomLoop}" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${isPt ? 'Ciclo Aleatório' : 'Random Loop'}</button>
-            <button class="btn btn-accent" data-act="circuit" title="${tips.circuit}" data-tooltip="${tips.circuit}">${t('partyCircuit')}</button>
-            <button class="btn" data-act="tournament" title="${tips.tournament}" data-tooltip="${tips.tournament}" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
-            <button class="btn" data-act="online" title="${tips.online}" data-tooltip="${tips.online}" style="border-color:var(--p1);color:var(--p1);gap:6px;">🌐 ${t('onlineRoom')} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:var(--p1);color:var(--p1);opacity:0.9;">Experimental</span></button>
-            <button class="btn" data-act="vr-browse" title="${tips.vrBrowse}" data-tooltip="${tips.vrBrowse}" style="border-color:#a855f7;color:#e9d5ff;gap:6px;">🥽 ${isPt ? 'Modo VR' : 'VR Browse'} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:#a855f7;color:#e9d5ff;opacity:0.9;">Experimental</span></button>
-            <button class="btn" data-act="how" title="${tips.how}" data-tooltip="${tips.how}">${t('howToPlay')}</button>
+            <button class="btn" data-act="random-loop" data-tooltip="${tips.randomLoop}" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${isPt ? 'Ciclo Aleatório' : 'Random Loop'}</button>
+            <button class="btn btn-accent" data-act="circuit" data-tooltip="${tips.circuit}">${t('partyCircuit')}</button>
+            <button class="btn" data-act="tournament" data-tooltip="${tips.tournament}" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
+            <button class="btn" data-act="online" data-tooltip="${tips.online}" style="border-color:var(--p1);color:var(--p1);gap:6px;">🌐 ${t('onlineRoom')} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:var(--p1);color:var(--p1);opacity:0.9;">Experimental</span></button>
+            <button class="btn" data-act="vr-browse" data-tooltip="${tips.vrBrowse}" style="border-color:#a855f7;color:#e9d5ff;gap:6px;">🥽 ${isPt ? 'Modo VR' : 'VR Browse'} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:#a855f7;color:#e9d5ff;opacity:0.9;">Experimental</span></button>
+            <button class="btn" data-act="how" data-tooltip="${tips.how}">${t('howToPlay')}</button>
           </div>
         </div>
 
