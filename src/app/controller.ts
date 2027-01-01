@@ -2422,25 +2422,34 @@ export class MotionPartyApp {
       parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>${t('cameraOn')}</span>`)
       parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="${t('stopCamera')}">${t('stopCamera')}</button>`)
     }
+    const isPt = this.settings.language === 'pt'
     if (this.screen === 'home') {
       const camLabel = camOn ? t('cameraSetup') : t('enableCamera')
+      const camTip = isPt
+        ? 'Abrir configuração da câmara e testar enquadramento'
+        : 'Open camera setup and check room framing'
       parts.push(
-        `<button class="icon-btn" data-top="camera-setup" aria-label="${camLabel}" title="${camLabel}" style="opacity:0.85;">📷 ${camLabel}</button>`,
+        `<button class="icon-btn" data-top="camera-setup" aria-label="${camLabel}" title="${camTip}" data-tooltip="${camTip}" style="opacity:0.85;">📷 ${camLabel}</button>`,
       )
     }
     if (this.endlessLoop) {
-      const lbl = this.settings.language === 'pt' ? `🔀 CICLO #${this.endlessGamesPlayed + 1}` : `🔀 LOOP #${this.endlessGamesPlayed + 1}`
+      const lbl = isPt ? `🔀 CICLO #${this.endlessGamesPlayed + 1}` : `🔀 LOOP #${this.endlessGamesPlayed + 1}`
       parts.push(`<span class="badge" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.16);">${lbl}</span>`)
     }
+    const langTip = isPt ? 'Mudar idioma (English / Português)' : 'Switch language (English / Português)'
     parts.push(
-      `<button class="icon-btn" data-top="lang" aria-label="Switch language" title="Switch language (English / Português)">🌐 ${this.settings.language.toUpperCase()}</button>`,
+      `<button class="icon-btn" data-top="lang" aria-label="${langTip}" title="${langTip}" data-tooltip="${langTip}">🌐 ${this.settings.language.toUpperCase()}</button>`,
     )
+    const muteTip = this.settings.muted
+      ? isPt ? 'Reativar som e música' : 'Unmute sound effects & music'
+      : isPt ? 'Silenciar som e música' : 'Mute sound effects & music'
     parts.push(
-      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${this.settings.muted ? 'Unmute audio' : 'Mute audio'}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
+      `<button class="icon-btn" data-top="mute" aria-pressed="${this.settings.muted}" aria-label="${muteTip}" title="${muteTip}" data-tooltip="${muteTip}">${this.settings.muted ? t('soundMuted') : t('soundOn')}</button>`,
     )
     if (this.screen === 'home') {
+      const setTip = isPt ? 'Dificuldade, áudio, câmara e acessibilidade' : 'Difficulty, audio, camera & accessibility settings'
       parts.push(
-        `<button class="icon-btn" data-top="settings" aria-label="${t('settings')}" title="${t('settings')}">⚙ ${t('settings')}</button>`,
+        `<button class="icon-btn" data-top="settings" aria-label="${t('settings')}" title="${setTip}" data-tooltip="${setTip}">⚙ ${t('settings')}</button>`,
       )
     }
     if (this.screen === 'play') {
@@ -2815,13 +2824,16 @@ export class MotionPartyApp {
     const allCount = GAME_ORDER.length
     const highCount = this.filteredGames('high').length
     const modCount = this.filteredGames('moderate').length
+    const tipAll = isPt ? 'Mostrar todos os 15 jogos' : 'Show all 15 games'
+    const tipHigh = isPt ? 'Jogos intensos com saltos e desvios rápidos' : 'Fast, high-cardio games with jumping and dodging'
+    const tipMod = isPt ? 'Jogos de ritmo moderado focados em poses, ritmo e reflexos' : 'Balanced-pace games focused on rhythm, poses, and reflexes'
     return `
       <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
         <span style="font-size:13px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;">${isPt ? 'Impacto:' : 'Impact:'}</span>
         <div class="seg-group" role="group" aria-label="${isPt ? 'Filtro de impacto' : 'Impact filter'}">
-          <button class="seg-btn" type="button" data-impact-filter="all" aria-pressed="${this.gameImpactFilter === 'all'}">${isPt ? 'Todos' : 'All'} (${allCount})</button>
-          <button class="seg-btn" type="button" data-impact-filter="high" aria-pressed="${this.gameImpactFilter === 'high'}">🔥 ${isPt ? 'Alto' : 'High'} (${highCount})</button>
-          <button class="seg-btn" type="button" data-impact-filter="moderate" aria-pressed="${this.gameImpactFilter === 'moderate'}">⚡ ${isPt ? 'Moderado' : 'Moderate'} (${modCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="all" aria-pressed="${this.gameImpactFilter === 'all'}" title="${tipAll}" data-tooltip="${tipAll}">${isPt ? 'Todos' : 'All'} (${allCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="high" aria-pressed="${this.gameImpactFilter === 'high'}" title="${tipHigh}" data-tooltip="${tipHigh}">🔥 ${isPt ? 'Alto' : 'High'} (${highCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="moderate" aria-pressed="${this.gameImpactFilter === 'moderate'}" title="${tipMod}" data-tooltip="${tipMod}">⚡ ${isPt ? 'Moderado' : 'Moderate'} (${modCount})</button>
         </div>
       </div>
     `
@@ -2839,6 +2851,27 @@ export class MotionPartyApp {
 
   private renderHome() {
     const ui = getUiStrings()
+    const isPt = this.settings.language === 'pt'
+    const tips = {
+      randomLoop: isPt
+        ? 'Sequência infinita e aleatória de jogos com transições automáticas'
+        : 'Play an endless shuffled loop of games with hands-free transitions',
+      circuit: isPt
+        ? 'Escolhe vários jogos seguidos e disputa o pódio final'
+        : 'Build a multi-game playlist and compete for the overall podium',
+      tournament: isPt
+        ? 'Torneio por eliminatórias para 3 a 16 jogadores'
+        : 'Bracket elimination tournament for 3 to 16 players',
+      online: isPt
+        ? 'Experimental: Joga à distância com código de sala (só pose, sem enviar vídeo)'
+        : 'Experimental: Play head-to-head online with a room code (pose-only, no video sent)',
+      vrBrowse: isPt
+        ? 'Experimental: Navega e escolhe jogos à distância usando gestos do corpo'
+        : 'Experimental: Browse and launch games hands-free using body gestures',
+      how: isPt
+        ? 'Guia rápido da câmara, espaço ideal, gestos e regras'
+        : 'Quick guide to camera setup, room spacing, gestures, and rules',
+    }
     const wrap = document.createElement('div')
     wrap.className = 'screen'
     wrap.innerHTML = `
@@ -2848,7 +2881,7 @@ export class MotionPartyApp {
             ${
               HAPPY_NEW_YEAR_THEME
                 ? `<div class="ny-banner">🎆 ${
-                    this.settings.language === 'pt'
+                    isPt
                       ? 'Feliz Ano Novo 2027! · Move mais, celebra mais! 🥂✨'
                       : 'Happy New Year 2027! · Move more, celebrate more! 🥂✨'
                   }</div>`
@@ -2859,12 +2892,12 @@ export class MotionPartyApp {
             <p style="margin:0;">${ui.subtitle}</p>
           </div>
           <div class="nav-actions">
-            <button class="btn" data-autofocus data-act="random-loop" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${this.settings.language === 'pt' ? 'Ciclo Aleatório' : 'Random Loop'}</button>
-            <button class="btn btn-accent" data-act="circuit">${t('partyCircuit')}</button>
-            <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
-            <button class="btn" data-act="online" style="border-color:var(--p1);color:var(--p1);gap:6px;">🌐 ${t('onlineRoom')} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:var(--p1);color:var(--p1);opacity:0.9;">Experimental</span></button>
-            <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;gap:6px;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:#a855f7;color:#e9d5ff;opacity:0.9;">Experimental</span></button>
-            <button class="btn" data-act="how">${t('howToPlay')}</button>
+            <button class="btn" data-autofocus data-act="random-loop" title="${tips.randomLoop}" data-tooltip="${tips.randomLoop}" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${isPt ? 'Ciclo Aleatório' : 'Random Loop'}</button>
+            <button class="btn btn-accent" data-act="circuit" title="${tips.circuit}" data-tooltip="${tips.circuit}">${t('partyCircuit')}</button>
+            <button class="btn" data-act="tournament" title="${tips.tournament}" data-tooltip="${tips.tournament}" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
+            <button class="btn" data-act="online" title="${tips.online}" data-tooltip="${tips.online}" style="border-color:var(--p1);color:var(--p1);gap:6px;">🌐 ${t('onlineRoom')} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:var(--p1);color:var(--p1);opacity:0.9;">Experimental</span></button>
+            <button class="btn" data-act="vr-browse" title="${tips.vrBrowse}" data-tooltip="${tips.vrBrowse}" style="border-color:#a855f7;color:#e9d5ff;gap:6px;">🥽 ${isPt ? 'Modo VR' : 'VR Browse'} <span class="pill" style="font-size:10px;padding:1px 6px;border-color:#a855f7;color:#e9d5ff;opacity:0.9;">Experimental</span></button>
+            <button class="btn" data-act="how" title="${tips.how}" data-tooltip="${tips.how}">${t('howToPlay')}</button>
           </div>
         </div>
 
