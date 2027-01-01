@@ -135,6 +135,24 @@ const PT_GAMES: Record<GameId, Partial<GameMeta>> = {
     lowImpactNote: 'Movimentos suaves com as mãos cortam as frutas facilmente.',
     practicePrompt: 'Passa uma mão rapidamente pelo ecrã.',
   },
+  'goofy-dance': {
+    title: 'Dança Maluca',
+    action: 'Vê a dança, memoriza e mantém a Barra de Ritmo lá em cima!',
+    finish: '60 s de memória',
+    intensity: 'Moderate',
+    instruction: 'Vê a sequência maluca de dança e repete os passos de memória ao teu ritmo! A Barra de Ritmo sobe quando acertas e desce se hesitares.',
+    lowImpactNote: 'Substitui agachamentos por passos divertidos de braços.',
+    practicePrompt: 'Faz uma pose maluca de dança com os braços!',
+  },
+  'freeze-statue': {
+    title: 'Estátua Congelada',
+    action: 'Corre no Sinal Verde — congela como estátua no Vermelho!',
+    finish: 'Primeiro a 100% ou 60 s',
+    intensity: 'High',
+    instruction: 'Corre no lugar e mexe os braços no Sinal Verde para avançar até à meta. Quando o Olho abrir a Vermelho, congela imóvel ou és empurrado para trás!',
+    lowImpactNote: 'Mexe apenas os braços no Sinal Verde — sem saltar nem correr.',
+    practicePrompt: 'Mexe os braços depressa e depois congela!',
+  },
 }
 
 export function getGameMeta(id: GameId): GameMeta {
@@ -439,6 +457,8 @@ export function getHowToPlayVoice(id: GameId): string {
     'jump-tug': 'Jump Tug! Jump rapidly to push the top rope flag into your opponent’s side before the timer hits zero!',
     'cyber-hoverboard': 'Cyber Hoverboard! Stay in one spot — lean your body left or right to steer lanes, jump full-track hurdles, duck under gates, and launch off golden ramps!',
     'fruit-slice': 'Fruit Slice! Swipe both hands fast like neon katanas to slice flying fruit in half and chain combos, but watch out for bombs!',
+    'goofy-dance': 'Groove Goof! Watch the goofy dance combo, then copy every move from memory at your own pace to keep your Groove Bar growing!',
+    'freeze-statue': 'Freeze Statue! Run in place and pump your arms on Green Light to race to the finish, then freeze completely still when the Guard Eye snaps Red!',
   }
   const pt: Record<GameId, string> = {
     'pose-wall': 'Parede de Poses! Encaixa o corpo em cada silhueta, como Estrela, V ao Alto ou Agachamento, e fica imóvel até a parede passar!',
@@ -454,6 +474,8 @@ export function getHowToPlayVoice(id: GameId): string {
     'jump-tug': 'Cabo de Saltos! Salta rapidamente para empurrar a bandeira da corda para o lado do adversário antes de acabar o tempo!',
     'cyber-hoverboard': 'Hoverboard Cyber! Fica no mesmo sítio — inclina o tronco para a esquerda ou direita para mudar de faixa, salta as barreiras largas, baixa-te nos portões e apanha rampas douradas!',
     'fruit-slice': 'Fatia Fruta! Passa as duas mãos depressa como lâminas neon para cortar as frutas ao meio e fazer combos, mas foge das bombas!',
+    'goofy-dance': 'Dança Maluca! Vê a coreografia maluca e repete cada passo de memória ao teu ritmo para fazer a Barra de Ritmo subir!',
+    'freeze-statue': 'Estátua Congelada! Corre no lugar e mexe os braços no Sinal Verde para chegar à meta, e congela totalmente imóvel quando o Olho abrir a Vermelho!',
   }
   return currentLang === 'pt' ? pt[id] : en[id]
 }

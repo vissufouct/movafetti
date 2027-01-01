@@ -6,6 +6,8 @@ import type { BrawlState } from '../games/avatar-brawl'
 import type { VolleyState } from '../games/puppet-volley'
 import { courtToDisplay } from '../games/puppet-volley'
 import type { LavaState } from '../games/lava-circle'
+import type { GoofyDanceState } from '../games/goofy-dance'
+import type { FreezeStatueState } from '../games/freeze-statue'
 
 /**
  * Generates a calibrated virtual P2 sparring partner for 1-Player (Solo) mode
@@ -108,6 +110,23 @@ export class SoloCpuPartner {
       action = cyc === 0 ? 'step-left' : cyc === 1 ? 'jump' : cyc === 2 ? 'step-right' : 'duck'
     } else if (gameId === 'fruit-slice') {
       action = Math.floor(t / 450) % 2 === 0 ? 'wide' : 'overhead'
+    } else if (gameId === 'goofy-dance' && state) {
+      const st = state as GoofyDanceState
+      const ls = st.lanes.P2
+      if (st.phase === 'dance' && !ls.roundDone && ls.stepIndex < st.routine.length) {
+        const reactBeat = difficulty === 'easy' ? 1800 : difficulty === 'expert' ? 750 : 1200
+        if ((t % reactBeat) < reactBeat * 0.72) {
+          descriptor = st.routine[ls.stepIndex].desc
+        }
+      }
+    } else if (gameId === 'freeze-statue' && state) {
+      const st = state as FreezeStatueState
+      if (st.phase === 'green') {
+        const speed = difficulty === 'easy' ? 420 : difficulty === 'expert' ? 220 : 300
+        action = Math.floor(t / speed) % 2 === 0 ? 'overhead' : 'wide'
+      } else {
+        action = 'relaxed'
+      }
     }
 
     const pose = buildSyntheticPose('P2', { action, descriptor, override, scale: 1, confidence: 0.95 })!

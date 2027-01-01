@@ -18,6 +18,8 @@ import type { JuggleState } from '../games/sky-juggle'
 import type { MemoryState } from '../games/pose-memory'
 import type { DepthRushState } from '../games/depth-rush'
 import type { FruitState } from '../games/fruit-slice'
+import type { GoofyDanceState } from '../games/goofy-dance'
+import type { FreezeStatueState } from '../games/freeze-statue'
 
 export type SimCommand = {
   action: SyntheticAction
@@ -281,6 +283,23 @@ export function computeSimCommand(
         const swingOffset = Math.sin(tSec * 14) * 38
         const joint = target.u >= 0 ? 'rWrist' : 'lWrist'
         return { action: 'relaxed', override: { [joint]: { x: pt.x + swingOffset, y: pt.y } } }
+      }
+      return { action: 'relaxed' }
+    }
+
+    case 'goofy-dance': {
+      const st = state as GoofyDanceState
+      const ls = st.lanes[lane]
+      if (st.phase === 'dance' && !ls.roundDone && ls.stepIndex < st.routine.length) {
+        return { action: 'relaxed', descriptor: st.routine[ls.stepIndex].desc }
+      }
+      return { action: 'relaxed' }
+    }
+
+    case 'freeze-statue': {
+      const st = state as FreezeStatueState
+      if (st.phase === 'green') {
+        return { action: Math.floor(tSec * 4) % 2 === 0 ? 'overhead' : 'wide' }
       }
       return { action: 'relaxed' }
     }

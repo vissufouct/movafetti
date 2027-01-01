@@ -11,6 +11,8 @@ import { poseMemoryGame, MEMORY_TUNING } from '../src/games/pose-memory'
 import { jumpTugGame } from '../src/games/jump-tug'
 import { depthRushGame, DEPTH_RUSH_TUNING } from '../src/games/depth-rush'
 import { fruitSliceGame, FRUIT_TUNING } from '../src/games/fruit-slice'
+import { goofyDanceGame, GOOFY_DANCE_TUNING } from '../src/games/goofy-dance'
+import { freezeStatueGame } from '../src/games/freeze-statue'
 import { createTournament, getActiveMatch, recordTournamentGame } from '../src/core/tournament'
 import { fromLocal } from '../src/core/calibration'
 import { LaneTracker } from '../src/core/lanes'
@@ -798,5 +800,105 @@ describe('G10–G13 & Tournament Mode', () => {
     expect(st.lanes.P1.halves.length).toBe(2)
     expect(st.lanes.P2.bombsHit).toBe(1)
     expect(st.lanes.P2.score).toBe(50 - FRUIT_TUNING.bombPenalty)
+  })
+
+  it('G16 Groove Goof: watch -> own-pace dance memory, Groove Bar grows on match & lowers on pause (score only, no KO), brand-new routine per round', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = goofyDanceGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 11)
+    expect(st.phase).toBe('watch')
+    expect(st.routine.length).toBe(3)
+    const r1Ids = st.routine.map((m) => m.id)
+
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    // Advance past watch phase
+    const watchMs = st.routine.length * GOOFY_DANCE_TUNING.moveShowMs.standard + 50
+    while (t < watchMs) {
+      t += 50
+      st = goofyDanceGame.tick(st, { frames: [] }, t, 50).state
+    }
+    expect(st.phase).toBe('dance')
+
+    // P1 nails move 0 -> Groove Bar grows & scores; P2 stays relaxed -> Groove Bar lowers (never KO)
+    const targetDesc = st.routine[0].desc
+    const startMeterP1 = st.lanes.P1.meter
+    const startMeterP2 = st.lanes.P2.meter
+    for (let i = 0; i < 25; i++) {
+      t += 20
+      const fr = frameFromActions(t, { action: 'relaxed', descriptor: targetDesc }, { action: 'relaxed' }, f1, f2)
+      st = goofyDanceGame.tick(st, { frames: [fr] }, t, 20).state
+    }
+    expect(st.lanes.P1.movesNailed).toBe(1)
+    expect(st.lanes.P1.score).toBeGreaterThan(0)
+    expect(st.lanes.P1.meter).toBeGreaterThan(startMeterP1)
+    expect(st.lanes.P2.meter).toBeLessThan(startMeterP2)
+    expect(st.finished).toBe(false)
+
+    // Complete remaining moves for both -> advances to Round 2 with a brand-new 4-move routine!
+    for (let step = 0; step < 3; step++) {
+      for (let i = 0; i < 25; i++) {
+        t += 20
+        const d1 = st.lanes.P1.stepIndex < st.routine.length ? st.routine[st.lanes.P1.stepIndex].desc : undefined
+        const d2 = st.lanes.P2.stepIndex < st.routine.length ? st.routine[st.lanes.P2.stepIndex].desc : undefined
+        const fr = frameFromActions(
+          t,
+          { action: 'relaxed', descriptor: d1 },
+          { action: 'relaxed', descriptor: d2 },
+          f1,
+          f2,
+        )
+        st = goofyDanceGame.tick(st, { frames: [fr] }, t, 20).state
+      }
+    }
+    // Wait out round-clear banner
+    for (let i = 0; i < 40; i++) {
+      t += 50
+      st = goofyDanceGame.tick(st, { frames: [] }, t, 50).state
+    }
+    expect(st.round).toBe(2)
+    expect(st.phase).toBe('watch')
+    expect(st.routine.length).toBe(4)
+    expect(st.routine.map((m) => m.signature)).not.toEqual(r1Ids)
+
+    // Procedural freshness: different match seeds generate distinct goofy routines & respect Low Impact
+    const stA = goofyDanceGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 101)
+    const stB = goofyDanceGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 202)
+    expect(stA.routine.map((m) => m.signature)).not.toEqual(stB.routine.map((m) => m.signature))
+    const stLow = goofyDanceGame.start({ difficulty: 'standard', lowImpact: true, calibrations: cal }, 303)
+    expect(stLow.routine.every((m) => !m.signature.endsWith(':squat'))).toBe(true)
+  })
+
+  it('G17 Freeze Statue: advances on Green Light motion, stays safe when frozen on Red, and knocks back on Red twitch', () => {
+    const cal = { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') }
+    let st = freezeStatueGame.start({ difficulty: 'standard', lowImpact: false, calibrations: cal }, 42)
+    expect(st.phase).toBe('green')
+    const f1 = new TrackFilter('P1')
+    const f2 = new TrackFilter('P2')
+    let t = 0
+    // Sprint both players during Green Light
+    for (let i = 0; i < 40; i++) {
+      t += 40
+      const act = i % 2 === 0 ? 'overhead' : 'wide'
+      const fr = frameFromActions(t, { action: act }, { action: act }, f1, f2)
+      st = freezeStatueGame.tick(st, { frames: [fr] }, t, 40).state
+    }
+    expect(st.lanes.P1.progress).toBeGreaterThan(5)
+    expect(st.lanes.P2.progress).toBeGreaterThan(5)
+
+    // Enter Red Light cleanly (P1 freezes still during grace window, P2 keeps pumping -> P2 gets caught & pushed back!)
+    st = { ...st, phase: 'red', phaseStartMs: t, phaseDurationMs: 4000 }
+    const p1Before = st.lanes.P1.progress
+    const p2Before = st.lanes.P2.progress
+    for (let i = 0; i < 24; i++) {
+      t += 40
+      const p2Act = i % 2 === 0 ? 'overhead' : 'wide'
+      const fr = frameFromActions(t, { action: 'relaxed' }, { action: p2Act }, f1, f2)
+      st = freezeStatueGame.tick(st, { frames: [fr] }, t, 40).state
+    }
+    expect(st.lanes.P1.caughtCount).toBe(0)
+    expect(st.lanes.P1.progress).toBe(p1Before)
+    expect(st.lanes.P2.caughtCount).toBeGreaterThanOrEqual(1)
+    expect(st.lanes.P2.progress).toBeLessThan(p2Before)
   })
 })

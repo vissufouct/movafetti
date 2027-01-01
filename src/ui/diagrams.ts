@@ -181,5 +181,21 @@ export function gameDiagramSvg(id: GameId): string {
         <circle cx="242" cy="128" r="17" fill="#1e293b" stroke="#ff3355" stroke-width="3" stroke-dasharray="5 3"/>
         <text x="242" y="134" text-anchor="middle" fill="#ffffff" font-size="16">💣</text>
       </svg>`
+    case 'goofy-dance':
+      return `<svg viewBox="0 0 320 180" width="100%" height="100%" aria-hidden="true">
+        <rect width="320" height="180" fill="#0c1222"/>
+        <rect x="26" y="34" width="18" height="116" rx="9" fill="#1e293b" stroke="#22e5ff" stroke-width="2"/>
+        <rect x="28" y="62" width="14" height="86" rx="7" fill="#ffd84d"/>
+        <circle cx="160" cy="54" r="14" fill="none" stroke="#f472b6" stroke-width="4"/>
+        <path d="M160 68 L160 112 M160 80 L124 62 L112 88 M160 80 L204 48 M160 112 L140 154 M160 112 L182 154" stroke="#f472b6" stroke-width="5" stroke-linecap="round" fill="none"/>
+      </svg>`
+    case 'freeze-statue':
+      return `<svg viewBox="0 0 320 180" width="100%" height="100%" aria-hidden="true">
+        <rect width="320" height="180" fill="#0c1222"/>
+        <ellipse cx="160" cy="44" rx="44" ry="20" fill="rgba(255,51,85,0.22)" stroke="#ff3355" stroke-width="3"/>
+        <circle cx="160" cy="44" r="10" fill="#ff3355"/>
+        <rect x="44" y="142" width="232" height="12" rx="6" fill="#1e293b"/>
+        <rect x="44" y="142" width="150" height="12" rx="6" fill="#22e5ff"/>
+      </svg>`
   }
 }

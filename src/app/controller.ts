@@ -35,6 +35,7 @@ import {
   type SoloMode,
 } from '../core/session'
 import { HighScoreStore, isLowerScoreBetter, requiresOpponent } from '../core/highscores'
+import { downloadTelemetryJson, RandomLoopTelemetry } from '../core/telemetry'
 import {
   createTournament,
   getActiveMatch,
@@ -44,7 +45,7 @@ import {
   type TournamentState,
 } from '../core/tournament'
 import { SoloCpuPartner } from '../core/cpu'
-import { CAMERA_PROFILES, profileToSettingsPatch, SettingsStore, type CameraProfile, type Settings } from '../core/settings'
+import { SettingsStore, CAMERA_PROFILES, profileToSettingsPatch, type CameraProfile, type Settings } from '../core/settings'
 import { getDifficultyLabel, getGameMeta, getHowToPlayVoice, getPromptText, getSpotLockMessage, getUiStrings, t, type Language } from '../core/i18n'
 import { GAMES, UI } from '../core/strings'
 import {
@@ -87,6 +88,8 @@ import { poseMemoryGame, validateMemoryPractice } from '../games/pose-memory'
 import { jumpTugGame, validateTugPractice } from '../games/jump-tug'
 import { depthRushGame, depthRushVariantOf, validateDepthRushPractice } from '../games/depth-rush'
 import { fruitSliceGame, validateFruitPractice } from '../games/fruit-slice'
+import { goofyDanceGame, validateGoofyDancePractice } from '../games/goofy-dance'
+import { freezeStatueGame, validateFreezeStatuePractice } from '../games/freeze-statue'
 import { drawGameIntro, drawGamePreview } from '../render/intro'
 import { launchWinnerConfetti } from '../render/confetti'
 import { CameraManager, type CameraDevice, type CameraError } from '../providers/camera'
@@ -111,6 +114,7 @@ import { gameDiagramSvg } from '../ui/diagrams'
 export type ScreenId =
   | 'home'
   | 'choose'
+  | 'random-loop-setup'
   | 'vr-browse'
   | 'online-lobby'
   | 'tournament-setup'
@@ -129,6 +133,8 @@ export type ScreenId =
 
 const IDLE_RELEASE_MS = 90_000
 const IDLE_WARN_MS = 80_000
+/** Temporary seasonal theme flag — flip to false anytime to restore the standard theme. */
+const HAPPY_NEW_YEAR_THEME = true
 
 export class MotionPartyApp {
   private root: HTMLElement
@@ -187,11 +193,24 @@ export class MotionPartyApp {
   private circuitDurationMin = minCircuitMinutes(GAME_ORDER.length)
   private circuitShuffle = false
   private circuitSelected = new Set<GameId>(GAME_ORDER)
+  private chooseFocusedSingle = false
+  private gameImpactFilter: 'all' | 'high' | 'moderate' = 'all'
+  private quickDurationSec = 60
+  private endlessLoop = false
+  private endlessPerGameSec = 60
+  private endlessSelected = new Set<GameId>(GAME_ORDER)
+  private endlessQueue: GameId[] = []
+  private endlessGamesPlayed = 0
+  private endlessStandings: Record<Lane, number> = { P1: 0, P2: 0 }
+  private endlessRecordedMatchId: string | null = null
+  private endlessTelemetry: RandomLoopTelemetry | null = null
+  private lastManualStartUsed = false
   private tournament: TournamentState | null = null
   private tournamentNames: string[] = []
   private tournamentPerGameSec = 30
   private tournamentGamesPerMatch = 3
   private tournamentRecordedMatchId = ''
+  private lastTournamentMatchId: string | null = null
   private currentMatchId = ''
   private copycatSwapStarter = false
   private lastResult: Result | null = null
@@ -260,6 +279,9 @@ export class MotionPartyApp {
   private hoverPreviewRaf: number | null = null
   private hoverPreviewCanvas: HTMLCanvasElement | null = null
   private hoverPopover: HTMLElement | null = null
+  private homeCardsRaf: number | null = null
+  private nyFireworksCanvas: HTMLCanvasElement | null = null
+  private nyFireworksRaf: number | null = null
   private stopConfetti: (() => void) | null = null
   private arenaCelebrateUntilMs: number | null = null
   private arenaCelebrateResult: Result | null = null
@@ -368,7 +390,102 @@ export class MotionPartyApp {
   private applySettingsClasses() {
     this.root.classList.toggle('high-contrast', this.settings.highContrast)
     this.root.classList.toggle('reduced-motion', this.settings.reducedMotion)
+    this.root.classList.toggle('theme-new-year', HAPPY_NEW_YEAR_THEME)
     this.diagBox.hidden = !this.settings.diagnostics
+    this.syncNewYearFireworks()
+  }
+
+  private syncNewYearFireworks() {
+    const isMenuScreen =
+      this.screen === 'home' ||
+      this.screen === 'choose' ||
+      this.screen === 'random-loop-setup' ||
+      this.screen === 'result' ||
+      this.screen === 'circuit-done'
+    const shouldRun = HAPPY_NEW_YEAR_THEME && isMenuScreen && !this.settings.reducedMotion
+    if (!shouldRun) {
+      if (this.nyFireworksRaf !== null) {
+        cancelAnimationFrame(this.nyFireworksRaf)
+        this.nyFireworksRaf = null
+      }
+      if (this.nyFireworksCanvas) {
+        this.nyFireworksCanvas.remove()
+        this.nyFireworksCanvas = null
+      }
+      return
+    }
+    if (this.nyFireworksCanvas) return
+    const canvas = document.createElement('canvas')
+    canvas.className = 'ny-fireworks-canvas'
+    canvas.setAttribute('aria-hidden', 'true')
+    this.root.prepend(canvas)
+    this.nyFireworksCanvas = canvas
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+
+    const colors = ['#ffd84d', '#fef08a', '#22e5ff', '#f472b6', '#84ff00']
+    type Spark = { x: number; y: number; vx: number; vy: number; col: string; life: number; maxLife: number }
+    const sparks: Spark[] = []
+    let nextBurstMs = 0
+    let lastT = performance.now()
+
+    const spawnBurst = (w: number, h: number) => {
+      const bx = w * (0.12 + Math.random() * 0.76)
+      const by = h * (0.1 + Math.random() * 0.34)
+      const col = colors[Math.floor(Math.random() * colors.length)]
+      const count = 18
+      for (let i = 0; i < count; i++) {
+        const ang = (i / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.2
+        const spd = 45 + Math.random() * 85
+        sparks.push({ x: bx, y: by, vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd, col, life: 0, maxLife: 0.95 + Math.random() * 0.45 })
+      }
+    }
+
+    const tick = (now: number) => {
+      if (this.nyFireworksCanvas !== canvas || !canvas.isConnected) {
+        this.nyFireworksRaf = null
+        return
+      }
+      const w = window.innerWidth || 1280
+      const h = window.innerHeight || 800
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w
+        canvas.height = h
+      }
+      const dt = Math.min(0.05, Math.max(0.008, (now - lastT) / 1000))
+      lastT = now
+      ctx.clearRect(0, 0, w, h)
+
+      if (now >= nextBurstMs) {
+        spawnBurst(w, h)
+        nextBurstMs = now + 950 + Math.random() * 900
+      }
+
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i]
+        s.life += dt
+        if (s.life >= s.maxLife) {
+          sparks.splice(i, 1)
+          continue
+        }
+        s.vy += 42 * dt
+        s.vx *= 0.985
+        s.x += s.vx * dt
+        s.y += s.vy * dt
+        const a = 1 - s.life / s.maxLife
+        ctx.save()
+        ctx.globalAlpha = a * 0.85
+        ctx.fillStyle = s.col
+        ctx.shadowColor = s.col
+        ctx.shadowBlur = 8
+        ctx.beginPath()
+        ctx.arc(s.x, s.y, 2.2 * a + 0.8, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.restore()
+      }
+      this.nyFireworksRaf = requestAnimationFrame(tick)
+    }
+    this.nyFireworksRaf = requestAnimationFrame(tick)
   }
 
   private orientationKey() {
@@ -569,6 +686,10 @@ export class MotionPartyApp {
   }
 
   endSession() {
+    if (this.endlessTelemetry && this.endlessTelemetry.hasData()) {
+      downloadTelemetryJson(this.endlessTelemetry.buildReport())
+    }
+    this.endlessTelemetry = null
     this.audio.stopMusic()
     this.stopCameraOnly()
     this.engine?.clearBuffers()
@@ -576,11 +697,68 @@ export class MotionPartyApp {
     this.calibrations = {}
     this.calibratedByName.clear()
     this.circuit = null
+    this.endlessLoop = false
+    this.endlessQueue = []
+    this.endlessGamesPlayed = 0
+    this.endlessStandings = { P1: 0, P2: 0 }
+    this.endlessRecordedMatchId = null
     this.lastResult = null
     this.confirmAction = null
     this.screen = 'home'
     this.renderTopStrip()
     this.renderUI()
+  }
+
+  private refillEndlessQueue(avoid?: GameId) {
+    const pool = GAME_ORDER.filter((id) => this.endlessSelected.has(id))
+    const source = pool.length > 0 ? pool : [...GAME_ORDER]
+    const bag = shuffle([...source], makeRng(newSeed()))
+    if (avoid && bag.length > 1 && bag[0] === avoid) {
+      const last = bag.length - 1
+      ;[bag[0], bag[last]] = [bag[last], bag[0]]
+    }
+    this.endlessQueue = bag
+  }
+
+  private peekNextEndlessGame(avoid?: GameId): GameId {
+    if (this.endlessQueue.length === 0) this.refillEndlessQueue(avoid)
+    return this.endlessQueue[0]
+  }
+
+  private popNextEndlessGame(avoid?: GameId): GameId {
+    if (this.endlessQueue.length === 0) this.refillEndlessQueue(avoid)
+    return this.endlessQueue.shift()!
+  }
+
+  private startEndlessRandomLoop() {
+    this.playMode = 'quick'
+    this.circuit = null
+    this.tournament = null
+    this.endlessLoop = true
+    this.endlessQueue = []
+    this.endlessGamesPlayed = 0
+    this.endlessStandings = { P1: 0, P2: 0 }
+    this.endlessRecordedMatchId = null
+    this.endlessTelemetry = new RandomLoopTelemetry({
+      playerCount: this.playerCount,
+      soloMode: this.soloMode,
+      difficulty: this.settings.difficulty,
+      lowImpact: this.settings.lowImpact,
+      practiceBeforeGame: this.settings.practiceBeforeGame,
+      language: this.settings.language,
+      modelVariant: this.settings.modelVariant,
+      perGameSec: this.endlessPerGameSec,
+      gamesInPool: GAME_ORDER.filter((id) => this.endlessSelected.has(id)),
+      viewport: {
+        w: typeof window !== 'undefined' ? window.innerWidth : 0,
+        h: typeof window !== 'undefined' ? window.innerHeight : 0,
+        dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      },
+      cameraFrame: { w: this.frameW, h: this.frameH },
+    })
+    this.selectedGame = this.popNextEndlessGame()
+    this.renderTopStrip()
+    this.enterIntro('auto')
   }
 
   newPlayers() {
@@ -621,6 +799,7 @@ export class MotionPartyApp {
       this.arenaCelebrateResult = null
     }
     this.clearCircuitAutoNext()
+    if (next === 'home') this.endlessLoop = false
     if (next !== 'settings' && next !== 'how-to-play') this.prevScreen = this.screen
     this.screen = next
     this.confirmAction = null
@@ -845,7 +1024,7 @@ export class MotionPartyApp {
     this.practiceDone = { P1: false, P2: false }
     this.practiceEnteredMs = clock.now()
     this.practiceSpokeReady = false
-    this.practicedGameKey = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+    this.practicedGameKey = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}:${this.endlessGamesPlayed}`
     this.readiness.reset()
     this.lastCountdownDigit = null
     this.go('practice')
@@ -960,7 +1139,7 @@ export class MotionPartyApp {
   }
 
   private enterReady(fromCalibration = false) {
-    const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+    const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}:${this.endlessGamesPlayed}`
     if (this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key) {
       this.enterPracticeOrReady()
       return
@@ -982,6 +1161,7 @@ export class MotionPartyApp {
   }
 
   private manualStartReady() {
+    this.lastManualStartUsed = true
     // Explicit manual Start click should always trigger the countdown (never silently fail if P2 isn't in frame yet)
     if (this.readiness.triggerStart(true, clock.now())) {
       this.audio.playSfx('ready')
@@ -1033,7 +1213,11 @@ export class MotionPartyApp {
         ? this.circuit.perGameMs
         : this.playMode === 'tournament' && this.tournament
           ? this.tournament.perGameMs
-          : undefined)
+          : this.endlessLoop
+            ? this.endlessPerGameSec * 1000
+            : this.playMode === 'quick'
+              ? this.quickDurationSec * 1000
+              : undefined)
     switch (this.selectedGame) {
       case 'pose-wall':
         eng = new MatchEngine(poseWallGame as Game<unknown, GameInput, unknown, unknown>, { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs, soloPure: this.isPureSolo }, seed)
@@ -1097,9 +1281,33 @@ export class MotionPartyApp {
           seed,
         )
         break
+      case 'goofy-dance':
+        eng = new MatchEngine(
+          goofyDanceGame as Game<unknown, GameInput, unknown, unknown>,
+          { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs, soloPure: this.isPureSolo },
+          seed,
+        )
+        break
+      case 'freeze-statue':
+        eng = new MatchEngine(
+          freezeStatueGame as Game<unknown, GameInput, unknown, unknown>,
+          { difficulty: diff, lowImpact, calibrations: cals, timeLimitMs, soloPure: this.isPureSolo },
+          seed,
+        )
+        break
     }
 
     this.engine = eng
+    if (this.endlessLoop && this.endlessTelemetry) {
+      this.endlessTelemetry.updateCameraFrame(this.frameW, this.frameH)
+      this.endlessTelemetry.beginMatch(
+        this.selectedGame,
+        Math.max(0, (clock.now() - this.introStartMs) / 1000),
+        this.lastManualStartUsed,
+        this.calibrations,
+      )
+    }
+    this.lastManualStartUsed = false
     this.audio.playSfx('go')
     if (this.selectedGame !== 'rhythm-strike') {
       this.audio.startGameMusic(this.selectedGame)
@@ -1264,7 +1472,8 @@ export class MotionPartyApp {
       this.screen === 'intro' ||
       this.screen === 'ready' ||
       this.screen === 'play' ||
-      (this.playMode === 'circuit' && (this.screen === 'result' || this.screen === 'circuit-done'))
+      (this.playMode === 'circuit' && (this.screen === 'result' || this.screen === 'circuit-done')) ||
+      (this.endlessLoop && this.screen === 'result')
     if (!activeStage || !this.provider || !this.provider.status().ready) return
 
     const raw = this.provider.process(this.camera.videoElement, now)
@@ -1496,7 +1705,7 @@ export class MotionPartyApp {
           this.introAutoCalibrated = true
         }
       }
-      const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}`
+      const key = `${this.selectedGame}:${this.circuit?.index ?? 0}:${this.tournament?.activeMatchId ?? 'q'}:${this.endlessGamesPlayed}`
       const willPractice = this.settings.practiceBeforeGame && !this.isOnline && this.practicedGameKey !== key
       if (this.introWaitForHand) {
         const players = this.lastFrame?.players ?? { P1: null, P2: null }
@@ -1728,6 +1937,10 @@ export class MotionPartyApp {
             return validateDepthRushPractice(pf, cal)
           case 'fruit-slice':
             return validateFruitPractice(pf, cal)
+          case 'goofy-dance':
+            return validateGoofyDancePractice(pf, cal)
+          case 'freeze-statue':
+            return validateFreezeStatuePractice(pf, cal)
         }
       }
       const lanesToCheck: readonly Lane[] = this.isSolo ? ['P1'] : LANES
@@ -1779,10 +1992,10 @@ export class MotionPartyApp {
       return
     }
 
-    // Hands-free Party Circuit raise-hand gesture on Result & Final Champion screens
+    // Hands-free Party Circuit / Endless Random Loop raise-hand gesture on Result & Final Champion screens
     if (
-      this.playMode === 'circuit' &&
-      (this.screen === 'result' || this.screen === 'circuit-done') &&
+      ((this.playMode === 'circuit' && (this.screen === 'result' || this.screen === 'circuit-done')) ||
+        (this.endlessLoop && this.screen === 'result')) &&
       this.circuitAdvanceFn &&
       (!this.isOnline || this.onlineRole === 'host')
     ) {
@@ -1881,6 +2094,23 @@ export class MotionPartyApp {
         onEvent: (ev) => this.handleGameEvent(ev),
       })
 
+      if (this.endlessLoop && this.endlessTelemetry && this.engine.phase === 'playing') {
+        const pst = this.provider?.status()
+        const diag = this.engine.diagnosticsSnapshot
+        this.endlessTelemetry.sampleTick({
+          nowMs: now,
+          renderFps: this.renderFps,
+          poseHz: pst?.poseHz ?? 0,
+          inferenceMs: pst?.inferenceMs ?? 0,
+          poseAgeMs: this.lastSampleMs > 0 ? Math.max(0, now - this.lastSampleMs) : 0,
+          p1Valid: Boolean(this.lastFrame?.players.P1?.valid),
+          p2Valid: Boolean(this.lastFrame?.players.P2?.valid),
+          droppedSamples: diag.droppedSamples,
+          qualityTier: this.qualityTier,
+          pauseReasons: diag.pauseReasons,
+        })
+      }
+
       // Resume music / percussion track when countdown finishes
       if (prevPhase === 'countdown' && this.engine.phase === 'playing') {
         this.audio.playSfx('go')
@@ -1905,7 +2135,20 @@ export class MotionPartyApp {
           this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
         } else if (this.playMode === 'tournament' && this.tournament && this.tournamentRecordedMatchId !== this.currentMatchId) {
           this.tournamentRecordedMatchId = this.currentMatchId
+          this.lastTournamentMatchId = this.tournament.activeMatchId
           this.tournament = recordTournamentGame(this.tournament, this.engine.result)
+        } else if (this.endlessLoop && this.endlessRecordedMatchId !== this.currentMatchId) {
+          this.endlessRecordedMatchId = this.currentMatchId
+          this.endlessGamesPlayed += 1
+          if (this.engine.result.winner === 'P1') {
+            this.endlessStandings.P1 += 2
+          } else if (this.engine.result.winner === 'P2') {
+            this.endlessStandings.P2 += 2
+          } else {
+            this.endlessStandings.P1 += 1
+            this.endlessStandings.P2 += 1
+          }
+          this.endlessTelemetry?.recordMatchResult(this.engine.result, this.endlessStandings)
         }
         if (this.isOnline && this.onlineRole === 'host') {
           this.onlinePeer?.sendControl({
@@ -2110,6 +2353,10 @@ export class MotionPartyApp {
       parts.push(`<span class="badge badge-camera" data-testid="camera-on-badge"><span class="dot"></span>${t('cameraOn')}</span>`)
       parts.push(`<button class="icon-btn" data-top="stop-cam" aria-label="${t('stopCamera')}">${t('stopCamera')}</button>`)
     }
+    if (this.endlessLoop) {
+      const lbl = this.settings.language === 'pt' ? `🔀 CICLO #${this.endlessGamesPlayed + 1}` : `🔀 LOOP #${this.endlessGamesPlayed + 1}`
+      parts.push(`<span class="badge" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.16);">${lbl}</span>`)
+    }
     parts.push(
       `<button class="icon-btn" data-top="lang" aria-label="Switch language" title="Switch language (English / Português)">🌐 ${this.settings.language.toUpperCase()}</button>`,
     )
@@ -2225,6 +2472,111 @@ export class MotionPartyApp {
 
   // ---- Screen rendering ----
 
+  private stopHomeCardAnimations() {
+    if (this.homeCardsRaf !== null) {
+      cancelAnimationFrame(this.homeCardsRaf)
+      this.homeCardsRaf = null
+    }
+  }
+
+  private startSingleCardAnimation(artEl: HTMLElement, gameId: GameId) {
+    this.stopHomeCardAnimations()
+    artEl.innerHTML = ''
+    artEl.style.position = 'relative'
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = 320
+    const h = 180
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(w * dpr)
+    canvas.height = Math.round(h * dpr)
+    canvas.style.cssText = 'width:100%;height:100%;display:block;border-radius:inherit;'
+    artEl.append(canvas)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    ctx.save()
+    ctx.scale(dpr, dpr)
+    drawGamePreview(ctx, w, h, gameId, 1450, this.isPureSolo)
+    ctx.restore()
+    if (this.settings.reducedMotion) return
+    let t0: number | null = null
+    const tick = (now: number) => {
+      if (!artEl.isConnected) {
+        this.homeCardsRaf = null
+        return
+      }
+      if (t0 === null) t0 = now
+      ctx.save()
+      ctx.scale(dpr, dpr)
+      drawGamePreview(ctx, w, h, gameId, 1450 + Math.max(0, now - t0), this.isPureSolo)
+      ctx.restore()
+      this.homeCardsRaf = requestAnimationFrame(tick)
+    }
+    this.homeCardsRaf = requestAnimationFrame(tick)
+  }
+
+  private startHomeCardAnimations(wrap: HTMLElement) {
+    this.stopHomeCardAnimations()
+    const entries: Array<{
+      el: HTMLElement
+      canvas: HTMLCanvasElement
+      ctx: CanvasRenderingContext2D
+      gameId: GameId
+      w: number
+      h: number
+      dpr: number
+      phaseOffset: number
+    }> = []
+    const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    const w = 320
+    const h = 180
+    wrap.querySelectorAll<HTMLElement>('[data-game]').forEach((card, idx) => {
+      const gameId = card.dataset.game as GameId
+      const art = card.querySelector<HTMLElement>('.game-card-art')
+      if (!art) return
+      art.innerHTML = ''
+      art.style.position = 'relative'
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.round(w * dpr)
+      canvas.height = Math.round(h * dpr)
+      canvas.style.cssText = 'width:100%;height:100%;display:block;border-radius:inherit;'
+      art.append(canvas)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) return
+      const phaseOffset = idx * 650
+      ctx.save()
+      ctx.scale(dpr, dpr)
+      drawGamePreview(ctx, w, h, gameId, 1450 + phaseOffset, this.isPureSolo)
+      ctx.restore()
+      entries.push({ el: art, canvas, ctx, gameId, w, h, dpr, phaseOffset })
+    })
+
+    if (this.settings.reducedMotion || entries.length === 0) return
+    let t0: number | null = null
+    let lastDraw = -Infinity
+    const tick = (now: number) => {
+      if (this.screen !== 'home' || !wrap.isConnected) {
+        this.homeCardsRaf = null
+        return
+      }
+      if (t0 === null) t0 = now
+      if (now - lastDraw >= 42) {
+        lastDraw = now
+        const elapsed = Math.max(0, now - t0)
+        const vh = window.innerHeight || 900
+        for (const e of entries) {
+          const r = e.el.getBoundingClientRect()
+          if (r.bottom < -40 || r.top > vh + 40) continue
+          e.ctx.save()
+          e.ctx.scale(e.dpr, e.dpr)
+          drawGamePreview(e.ctx, e.w, e.h, e.gameId, 1450 + elapsed + e.phaseOffset, this.isPureSolo)
+          e.ctx.restore()
+        }
+      }
+      this.homeCardsRaf = requestAnimationFrame(tick)
+    }
+    this.homeCardsRaf = requestAnimationFrame(tick)
+  }
+
   private stopHoverPreview() {
     if (this.hoverPreviewRaf !== null) {
       cancelAnimationFrame(this.hoverPreviewRaf)
@@ -2291,40 +2643,10 @@ export class MotionPartyApp {
     triggerEl.addEventListener('focusout', () => this.stopHoverPreview())
   }
 
-  private bindHoverPreview(triggerEl: HTMLElement, artEl: HTMLElement, gameId: GameId) {
-    artEl.style.position = 'relative'
-    const start = () => {
-      if (this.settings.reducedMotion) return
-      this.stopHoverPreview()
-      const canvas = document.createElement('canvas')
-      canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;border-radius:inherit;'
-      const r = artEl.getBoundingClientRect()
-      const dpr = Math.min(window.devicePixelRatio || 1, 2)
-      canvas.width = Math.max(240, Math.round(r.width * dpr))
-      canvas.height = Math.max(135, Math.round(r.height * dpr))
-      artEl.append(canvas)
-      this.hoverPreviewCanvas = canvas
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return
-      const t0 = performance.now()
-      const loop = () => {
-        if (this.hoverPreviewCanvas !== canvas) return
-        ctx.save()
-        ctx.scale(dpr, dpr)
-        drawGamePreview(ctx, canvas.width / dpr, canvas.height / dpr, gameId, performance.now() - t0)
-        ctx.restore()
-        this.hoverPreviewRaf = requestAnimationFrame(loop)
-      }
-      this.hoverPreviewRaf = requestAnimationFrame(loop)
-    }
-    triggerEl.addEventListener('mouseenter', start)
-    triggerEl.addEventListener('focus', start)
-    triggerEl.addEventListener('mouseleave', () => this.stopHoverPreview())
-    triggerEl.addEventListener('blur', () => this.stopHoverPreview())
-  }
-
   private renderUI() {
     this.stopHoverPreview()
+    this.stopHomeCardAnimations()
+    this.syncNewYearFireworks()
     this.stopConfetti?.()
     this.stopConfetti = null
     this.uiLayer.innerHTML = ''
@@ -2344,6 +2666,9 @@ export class MotionPartyApp {
         break
       case 'choose':
         this.renderChoose()
+        break
+      case 'random-loop-setup':
+        this.renderRandomLoopSetup()
         break
       case 'vr-browse':
         this.renderVrBrowse()
@@ -2397,6 +2722,38 @@ export class MotionPartyApp {
     primary?.focus()
   }
 
+  private filteredGames(filter: 'all' | 'high' | 'moderate' = this.gameImpactFilter): GameId[] {
+    if (filter === 'all') return [...GAME_ORDER]
+    if (filter === 'high') return GAME_ORDER.filter((id) => GAMES[id].intensity === 'High')
+    return GAME_ORDER.filter((id) => GAMES[id].intensity !== 'High')
+  }
+
+  private renderImpactFilterBar(): string {
+    const isPt = this.settings.language === 'pt'
+    const allCount = GAME_ORDER.length
+    const highCount = this.filteredGames('high').length
+    const modCount = this.filteredGames('moderate').length
+    return `
+      <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;">
+        <span style="font-size:13px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:0.04em;">${isPt ? 'Impacto:' : 'Impact:'}</span>
+        <div class="seg-group" role="group" aria-label="${isPt ? 'Filtro de impacto' : 'Impact filter'}">
+          <button class="seg-btn" type="button" data-impact-filter="all" aria-pressed="${this.gameImpactFilter === 'all'}">${isPt ? 'Todos' : 'All'} (${allCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="high" aria-pressed="${this.gameImpactFilter === 'high'}">🔥 ${isPt ? 'Alto' : 'High'} (${highCount})</button>
+          <button class="seg-btn" type="button" data-impact-filter="moderate" aria-pressed="${this.gameImpactFilter === 'moderate'}">⚡ ${isPt ? 'Moderado' : 'Moderate'} (${modCount})</button>
+        </div>
+      </div>
+    `
+  }
+
+  private bindImpactFilterBar(wrap: HTMLElement) {
+    wrap.querySelectorAll<HTMLElement>('[data-impact-filter]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.gameImpactFilter = b.dataset.impactFilter as 'all' | 'high' | 'moderate'
+        this.renderUI()
+      }),
+    )
+  }
+
   private renderHome() {
     const ui = getUiStrings()
     const wrap = document.createElement('div')
@@ -2405,6 +2762,15 @@ export class MotionPartyApp {
       <div class="container">
         <div class="hero">
           <div>
+            ${
+              HAPPY_NEW_YEAR_THEME
+                ? `<div class="ny-banner">🎆 ${
+                    this.settings.language === 'pt'
+                      ? 'Feliz Ano Novo 2027! · Move mais, celebra mais! 🥂✨'
+                      : 'Happy New Year 2027! · Move more, celebrate more! 🥂✨'
+                  }</div>`
+                : ''
+            }
             <h1 class="display-title">${ui.appName}</h1>
             <p style="font-weight:800;color:var(--text);margin:4px 0 2px;">${ui.tagline}</p>
             <p style="margin:0;">${ui.subtitle}</p>
@@ -2423,6 +2789,7 @@ export class MotionPartyApp {
                 : ''
             }
             <button class="btn btn-primary" data-autofocus data-act="quick">${t('quickPlay')}</button>
+            <button class="btn" data-act="random-loop" style="border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.14);">🔀 ${this.settings.language === 'pt' ? 'Ciclo Aleatório' : 'Random Loop'}</button>
             <button class="btn" data-act="vr-browse" style="border-color:#a855f7;color:#e9d5ff;">🥽 ${this.settings.language === 'pt' ? 'Modo VR' : 'VR Browse'}</button>
             <button class="btn btn-accent" data-act="circuit">${t('partyCircuit')}</button>
             <button class="btn" data-act="tournament" style="border-color:var(--gold);color:var(--gold);">🏆 ${t('tournament')}</button>
@@ -2437,8 +2804,12 @@ export class MotionPartyApp {
           <button class="btn" data-act="camera-setup">${this.camera.isActive ? t('cameraSetup') : t('enableCamera')}</button>
         </div>
 
+        <div class="row-between" style="margin:0 0 12px;flex-wrap:wrap;gap:10px;">
+          ${this.renderImpactFilterBar()}
+        </div>
+
         <div class="game-grid" role="list">
-          ${GAME_ORDER.map((id) => {
+          ${this.filteredGames().map((id) => {
             const g = getGameMeta(id)
             return `<div class="game-card" role="listitem" data-game="${id}" tabindex="0">
               <div class="game-card-art">${gameDiagramSvg(id)}</div>
@@ -2456,6 +2827,7 @@ export class MotionPartyApp {
         </div>
       </div>
     `
+    this.bindImpactFilterBar(wrap)
     wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
       b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
     )
@@ -2466,20 +2838,33 @@ export class MotionPartyApp {
       }),
     )
     wrap.querySelector('[data-act="quick"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
+      this.chooseFocusedSingle = false
       this.playMode = 'quick'
       this.go('choose')
     })
-    wrap.querySelector('[data-act="vr-browse"]')?.addEventListener('click', () => this.openVrBrowse())
+    wrap.querySelector('[data-act="random-loop"]')?.addEventListener('click', () => {
+      this.playMode = 'quick'
+      this.circuit = null
+      this.go('random-loop-setup')
+    })
+    wrap.querySelector('[data-act="vr-browse"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
+      this.openVrBrowse()
+    })
     wrap.querySelector('[data-act="circuit"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
       this.playMode = 'circuit'
       this.go('choose')
     })
     wrap.querySelector('[data-act="tournament"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
       this.playMode = 'tournament'
       this.playerCount = 2
       this.go('tournament-setup')
     })
     wrap.querySelector('[data-act="online"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
       this.playMode = 'quick'
       this.playerCount = 2
       this.go('online-lobby')
@@ -2489,9 +2874,9 @@ export class MotionPartyApp {
     wrap.querySelector('[data-act="camera-setup"]')?.addEventListener('click', () => this.go('setup'))
     wrap.querySelectorAll<HTMLElement>('[data-game]').forEach((card) => {
       const gameId = card.dataset.game as GameId
-      const art = card.querySelector<HTMLElement>('.game-card-art')
-      if (art) this.bindHoverPreview(card, art, gameId)
       const openGame = () => {
+        this.endlessLoop = false
+        this.chooseFocusedSingle = true
         this.playMode = 'quick'
         this.selectedGame = gameId
         this.go('choose')
@@ -2514,6 +2899,164 @@ export class MotionPartyApp {
         this.selectedGame = btn.dataset.demo as GameId
         this.enterIntro('home')
       })
+    })
+    this.uiLayer.append(wrap)
+    this.startHomeCardAnimations(wrap)
+  }
+
+  private renderRandomLoopSetup() {
+    const isPt = this.settings.language === 'pt'
+    const durPresets = [30, 45, 60, 90, 120] as const
+    const fmtDur = (s: number) => (s >= 120 ? '2 min' : `${s}s`)
+    const selCount = this.endlessSelected.size
+
+    const wrap = document.createElement('div')
+    wrap.className = 'screen'
+    wrap.innerHTML = `
+      <div class="container" style="max-width:860px;padding-top:28px;">
+        <div class="row-between" style="margin-bottom:8px;">
+          <h1 class="display-title" style="margin:0;color:#6ee7b7;">🔀 ${isPt ? 'Ciclo Aleatório Infinito' : 'Random Games Loop'}</h1>
+          <button class="btn" data-act="back">← ${t('back')}</button>
+        </div>
+        <p style="margin:0 0 16px;color:var(--muted);">
+          ${
+            isPt
+              ? 'Os jogos selecionados correm num ciclo aleatório infinito, um após o outro, até terminares a sessão.'
+              : 'Selected games run in an infinite shuffled loop, one after another, until you end the session.'
+          }
+        </p>
+
+        <div class="panel" style="display:flex;flex-direction:column;gap:14px;margin-bottom:14px;border-color:rgba(16,185,129,0.45);">
+          <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+            <strong style="min-width:130px;">⏱ ${isPt ? 'Tempo por Jogo' : 'Time per Game'}</strong>
+            <div class="seg-group" role="group" aria-label="Time per game">
+              ${durPresets
+                .map(
+                  (s) =>
+                    `<button class="seg-btn" data-edur="${s}" aria-pressed="${this.endlessPerGameSec === s}">${fmtDur(s)}</button>`,
+                )
+                .join('')}
+            </div>
+          </div>
+
+          <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+            <strong style="min-width:130px;">👥 ${isPt ? 'Jogadores' : 'Players'}</strong>
+            <div class="row" style="gap:10px;flex-wrap:wrap;">
+              <div class="seg-group" role="group" aria-label="Players">
+                <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">${t('players1')}</button>
+                <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">${t('players2')}</button>
+              </div>
+              ${
+                this.playerCount === 1
+                  ? `<div class="seg-group" role="group" aria-label="Solo play style">
+                      <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">${t('pureSolo')}</button>
+                      <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">${t('vsComputer')}</button>
+                    </div>`
+                  : ''
+              }
+            </div>
+          </div>
+
+          <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+            <strong style="min-width:130px;">⚡ ${isPt ? 'Nível' : 'Level'}</strong>
+            <div class="seg-group" role="group" aria-label="Difficulty level">
+              ${DIFFICULTIES.map(
+                (d) =>
+                  `<button class="seg-btn" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${getDifficultyLabel(d)}</button>`,
+              ).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-bottom:16px;">
+          <div class="row-between" style="margin-bottom:10px;flex-wrap:wrap;gap:10px;">
+            <strong>${isPt ? `Jogos no Ciclo (${selCount} / ${GAME_ORDER.length})` : `Games in Loop (${selCount} / ${GAME_ORDER.length})`}</strong>
+            <div class="row" style="gap:8px;flex-wrap:wrap;">
+              ${this.renderImpactFilterBar()}
+              <button class="btn" type="button" data-esel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">${this.gameImpactFilter === 'all' ? (isPt ? 'Selecionar Todos' : 'Select All') : isPt ? 'Selecionar Grupo' : 'Select Group'}</button>
+              <button class="btn" type="button" data-esel="none" style="min-height:34px;padding:4px 12px;font-size:13px;">${isPt ? 'Limpar' : 'Clear'}</button>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px;">
+            ${this.filteredGames().map((id) => {
+              const gm = getGameMeta(id)
+              const checked = this.endlessSelected.has(id)
+              return `<label class="toggle-label" style="padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid ${checked ? '#10b981' : 'var(--border)'};font-size:14px;">
+                <input type="checkbox" data-egame="${id}" ${checked ? 'checked' : ''} />
+                <span><strong>${gm.key} · ${gm.title}</strong></span>
+              </label>`
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="row-between" style="flex-wrap:wrap;gap:12px;">
+          <div class="row" style="gap:14px;">
+            <label class="toggle-label" style="font-size:14px;">
+              <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
+              ${t('warmUpPractice')}
+            </label>
+            <label class="toggle-label" style="font-size:14px;">
+              <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+              ${t('lowImpact')}
+            </label>
+          </div>
+          <button class="btn btn-primary" data-autofocus data-act="start-loop" ${selCount === 0 ? 'disabled' : ''} style="font-size:17px;padding:12px 26px;background:linear-gradient(135deg,#10b981,#059669);border-color:#34d399;color:#022c22;">
+            🔀 ${isPt ? '▶ Iniciar Ciclo Aleatório' : '▶ Start Random Loop'}
+          </button>
+        </div>
+      </div>
+    `
+
+    this.bindImpactFilterBar(wrap)
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('home'))
+    wrap.querySelectorAll<HTMLElement>('[data-edur]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.endlessPerGameSec = Number(b.dataset.edur)
+        this.renderUI()
+      }),
+    )
+    this.bindImpactFilterBar(wrap)
+    wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
+      b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-solo-mode]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.soloMode = b.dataset.soloMode as SoloMode
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLElement>('[data-diff]').forEach((b) =>
+      b.addEventListener('click', () => {
+        this.settingsStore.update({ difficulty: b.dataset.diff as Difficulty })
+        this.renderUI()
+      }),
+    )
+    wrap.querySelectorAll<HTMLInputElement>('[data-egame]').forEach((el) => {
+      const id = el.dataset.egame as GameId
+      if (el.parentElement) this.bindLabelHoverPreview(el.parentElement, id)
+      el.addEventListener('change', () => {
+        if (el.checked) this.endlessSelected.add(id)
+        else this.endlessSelected.delete(id)
+        this.renderUI()
+      })
+    })
+    wrap.querySelector('[data-esel="all"]')?.addEventListener('click', () => {
+      this.endlessSelected = new Set(this.filteredGames())
+      this.renderUI()
+    })
+    wrap.querySelector('[data-esel="none"]')?.addEventListener('click', () => {
+      this.endlessSelected = new Set()
+      this.renderUI()
+    })
+    wrap.querySelector<HTMLInputElement>('[data-toggle="practiceBeforeGame"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ practiceBeforeGame: (e.target as HTMLInputElement).checked })
+    })
+    wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
+      this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
+    })
+    wrap.querySelector('[data-act="start-loop"]')?.addEventListener('click', () => {
+      if (this.endlessSelected.size === 0) return
+      this.startEndlessRandomLoop()
     })
     this.uiLayer.append(wrap)
   }
@@ -2687,8 +3230,153 @@ export class MotionPartyApp {
   }
 
   private renderChoose() {
-    const g = GAMES[this.selectedGame]
+    const g = getGameMeta(this.selectedGame)
+    const isPt = this.settings.language === 'pt'
     const isCircuitConfig = this.playMode === 'circuit' || this.playMode === 'tournament'
+    const focusedSingle = this.playMode === 'quick' && this.chooseFocusedSingle
+    const durPresets = [30, 45, 60, 90, 120] as const
+    const fmtDur = (s: number) => (s >= 120 ? (isPt ? '2 min' : '2 min') : `${s}s`)
+
+    if (focusedSingle) {
+      const wrap = document.createElement('div')
+      wrap.className = 'screen'
+      wrap.innerHTML = `
+        <div class="container" style="max-width:780px;padding-top:28px;">
+          <div class="row-between" style="margin-bottom:16px;">
+            <div class="row" style="gap:10px;">
+              <span class="pill" style="color:var(--p1);border-color:var(--p1);">${g.key}</span>
+              <h1 class="display-title" style="margin:0;">${g.title}</h1>
+            </div>
+            <button class="btn" data-act="back">← ${t('back')}</button>
+          </div>
+
+          <div class="panel" style="margin-bottom:14px;">
+            <div class="row" style="align-items:center;gap:18px;">
+              <div style="flex:0 0 320px;max-width:100%;" class="game-card-art"></div>
+              <div style="flex:1;min-width:220px;">
+                <p style="margin:0 0 10px;font-size:17px;line-height:1.4;"><strong>${g.instruction}</strong></p>
+                <p style="margin:0 0 12px;color:var(--muted);font-size:14px;">${g.finish} · ${g.intensity}</p>
+                <button class="btn" type="button" data-act="choose-demo">▶ ${t('watchDemo')}</button>
+                ${
+                  g.id === 'rhythm-strike' && !this.isSolo
+                    ? `<div class="row" style="margin-top:12px;">
+                        <span style="font-size:14px;color:var(--muted);">${isPt ? 'Modo:' : 'Mode:'}</span>
+                        <div class="seg-group" role="group" aria-label="Rhythm Strike mode">
+                          <button class="seg-btn" data-rm="versus" aria-pressed="${this.rhythmMode === 'versus'}">Versus</button>
+                          <button class="seg-btn" data-rm="coop" aria-pressed="${this.rhythmMode === 'coop'}">Co-op</button>
+                        </div>
+                      </div>`
+                    : ''
+                }
+              </div>
+            </div>
+          </div>
+
+          <div class="panel" style="display:flex;flex-direction:column;gap:14px;margin-bottom:16px;">
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <strong style="min-width:110px;">⏱ ${isPt ? 'Duração' : 'Duration'}</strong>
+              <div class="seg-group" role="group" aria-label="Game duration">
+                ${durPresets
+                  .map(
+                    (s) =>
+                      `<button class="seg-btn" data-qdur="${s}" aria-pressed="${this.quickDurationSec === s}">${fmtDur(s)}</button>`,
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <strong style="min-width:110px;">👥 ${isPt ? 'Jogadores' : 'Players'}</strong>
+              <div class="row" style="gap:10px;flex-wrap:wrap;">
+                <div class="seg-group" role="group" aria-label="Players">
+                  <button class="seg-btn" data-players="1" aria-pressed="${this.playerCount === 1}">${t('players1')}</button>
+                  <button class="seg-btn" data-players="2" aria-pressed="${this.playerCount === 2}">${t('players2')}</button>
+                </div>
+                ${
+                  this.playerCount === 1
+                    ? `<div class="seg-group" role="group" aria-label="Solo play style">
+                        <button class="seg-btn" data-solo-mode="pure" aria-pressed="${this.soloMode === 'pure'}">${t('pureSolo')}</button>
+                        <button class="seg-btn" data-solo-mode="cpu" aria-pressed="${this.soloMode === 'cpu'}">${t('vsComputer')}</button>
+                      </div>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <div class="row-between" style="flex-wrap:wrap;gap:10px;">
+              <strong style="min-width:110px;">⚡ ${isPt ? 'Nível' : 'Level'}</strong>
+              <div class="seg-group" role="group" aria-label="Difficulty level">
+                ${DIFFICULTIES.map(
+                  (d) =>
+                    `<button class="seg-btn" data-diff="${d}" aria-pressed="${this.settings.difficulty === d}">${getDifficultyLabel(d)}</button>`,
+                ).join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="row-between" style="flex-wrap:wrap;gap:12px;">
+            <div class="row" style="gap:14px;">
+              <label class="toggle-label" style="font-size:14px;">
+                <input type="checkbox" data-toggle="practiceBeforeGame" ${this.settings.practiceBeforeGame ? 'checked' : ''} />
+                ${t('warmUpPractice')}
+              </label>
+              <label class="toggle-label" style="font-size:14px;">
+                <input type="checkbox" data-toggle="lowImpact" ${this.settings.lowImpact ? 'checked' : ''} />
+                ${t('lowImpact')}
+              </label>
+            </div>
+            <button class="btn btn-primary" data-autofocus data-act="continue" style="font-size:17px;padding:12px 26px;">
+              ${isPt ? '▶ Iniciar Jogo' : '▶ Start Game'}
+            </button>
+          </div>
+        </div>
+      `
+      this.bindImpactFilterBar(wrap)
+    wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('home'))
+      wrap.querySelector('[data-act="choose-demo"]')?.addEventListener('click', () => this.enterIntro('choose'))
+      wrap.querySelectorAll<HTMLElement>('[data-rm]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.rhythmMode = b.dataset.rm as RhythmMode
+          this.renderUI()
+        }),
+      )
+      wrap.querySelectorAll<HTMLElement>('[data-qdur]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.quickDurationSec = Number(b.dataset.qdur)
+          this.renderUI()
+        }),
+      )
+      this.bindImpactFilterBar(wrap)
+    wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
+        b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
+      )
+      wrap.querySelectorAll<HTMLElement>('[data-solo-mode]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.soloMode = b.dataset.soloMode as SoloMode
+          this.renderUI()
+        }),
+      )
+      wrap.querySelectorAll<HTMLElement>('[data-diff]').forEach((b) =>
+        b.addEventListener('click', () => {
+          this.settingsStore.update({ difficulty: b.dataset.diff as Difficulty })
+          this.renderUI()
+        }),
+      )
+      wrap.querySelector<HTMLInputElement>('[data-toggle="practiceBeforeGame"]')?.addEventListener('change', (e) => {
+        this.settingsStore.update({ practiceBeforeGame: (e.target as HTMLInputElement).checked })
+      })
+      wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
+        this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
+      })
+      wrap.querySelector('[data-act="continue"]')?.addEventListener('click', () => {
+        this.enterIntro('auto')
+      })
+      this.uiLayer.append(wrap)
+      const chooseArt = wrap.querySelector<HTMLElement>('.game-card-art')
+      if (chooseArt) this.startSingleCardAnimation(chooseArt, this.selectedGame)
+      return
+    }
+
     const selCount = this.circuitSelected.size
     const maxGamesForDur = this.circuitDurationMin * 2 // 30 s min per game => 2 games per minute
     const removeNeeded = Math.max(0, selCount - maxGamesForDur)
@@ -2737,11 +3425,14 @@ export class MotionPartyApp {
                     }
                   </div>
                 </div>
-                <div class="row" style="margin-top:14px;">
-                  ${GAME_ORDER.map(
-                    (id) =>
-                      `<button class="btn ${id === this.selectedGame ? 'btn-primary' : ''}" data-pick="${id}">${GAMES[id].key} ${GAMES[id].title}</button>`,
-                  ).join('')}
+                <div style="margin-top:14px;margin-bottom:8px;">${this.renderImpactFilterBar()}</div>
+                <div class="row">
+                  ${this.filteredGames()
+                    .map(
+                      (id) =>
+                        `<button class="btn ${id === this.selectedGame ? 'btn-primary' : ''}" data-pick="${id}">${GAMES[id].key} ${GAMES[id].title}</button>`,
+                    )
+                    .join('')}
                 </div>
               </div>`
             : `<div class="panel">
@@ -2779,20 +3470,23 @@ export class MotionPartyApp {
                     Shuffle game order
                   </label>
                 </div>
-                <div class="row-between" style="margin-bottom:8px;">
+                <div class="row-between" style="margin-bottom:8px;flex-wrap:wrap;gap:10px;">
                   <strong>Games Included (${this.circuitSelected.size} / ${GAME_ORDER.length})</strong>
-                  <div class="row">
-                    <button class="btn" type="button" data-csel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">Select All</button>
+                  <div class="row" style="gap:8px;flex-wrap:wrap;">
+                    ${this.renderImpactFilterBar()}
+                    <button class="btn" type="button" data-csel="all" style="min-height:34px;padding:4px 12px;font-size:13px;">${this.gameImpactFilter === 'all' ? 'Select All' : 'Select Group'}</button>
                     <button class="btn" type="button" data-csel="none" style="min-height:34px;padding:4px 12px;font-size:13px;">Clear</button>
                   </div>
                 </div>
                 <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;">
-                  ${GAME_ORDER.map(
-                    (id) => `<label class="toggle-label" style="padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid ${this.circuitSelected.has(id) ? 'var(--p1)' : 'var(--border)'};font-size:14px;">
+                  ${this.filteredGames()
+                    .map(
+                      (id) => `<label class="toggle-label" style="padding:8px 10px;border-radius:10px;background:var(--surface-2);border:1px solid ${this.circuitSelected.has(id) ? 'var(--p1)' : 'var(--border)'};font-size:14px;">
                       <input type="checkbox" data-cgame="${id}" ${this.circuitSelected.has(id) ? 'checked' : ''} />
                       <span><strong>${GAMES[id].key} · ${GAMES[id].title}</strong></span>
                     </label>`,
-                  ).join('')}
+                    )
+                    .join('')}
                 </div>
                 ${this.circuitShuffle ? '<p style="margin:8px 0 0;font-size:13px;color:var(--p1);">Selected games will be played in a random shuffled order.</p>' : ''}
               </div>`
@@ -2851,6 +3545,7 @@ export class MotionPartyApp {
         </div>
       </div>
     `
+    this.bindImpactFilterBar(wrap)
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => {
       this.go(this.playMode === 'tournament' ? 'tournament-setup' : 'home')
     })
@@ -2869,6 +3564,7 @@ export class MotionPartyApp {
         this.renderUI()
       }),
     )
+    this.bindImpactFilterBar(wrap)
     wrap.querySelectorAll<HTMLElement>('[data-players]').forEach((b) =>
       b.addEventListener('click', () => this.setPlayerCount(Number(b.dataset.players) as PlayerCount)),
     )
@@ -2903,7 +3599,7 @@ export class MotionPartyApp {
       })
     })
     wrap.querySelector('[data-csel="all"]')?.addEventListener('click', () => {
-      this.circuitSelected = new Set(GAME_ORDER)
+      this.circuitSelected = new Set(this.filteredGames())
       this.renderUI()
     })
     wrap.querySelector('[data-csel="none"]')?.addEventListener('click', () => {
@@ -2958,11 +3654,11 @@ export class MotionPartyApp {
       // Enter game instructions immediately while silently activating camera + auto-calibrating!
       this.enterIntro('auto')
     })
+    this.uiLayer.append(wrap)
     const chooseArt = wrap.querySelector<HTMLElement>('.game-card-art')
     if (chooseArt && this.playMode === 'quick') {
-      this.bindHoverPreview(chooseArt, chooseArt, this.selectedGame)
+      this.startSingleCardAnimation(chooseArt, this.selectedGame)
     }
-    this.uiLayer.append(wrap)
   }
 
   private renderTournamentSetup() {
@@ -3103,6 +3799,7 @@ export class MotionPartyApp {
       </div>
     `
 
+    this.bindImpactFilterBar(wrap)
     wrap.querySelector('[data-act="back"]')?.addEventListener('click', () => this.go('home'))
     wrap.querySelector('[data-act="sample-4"]')?.addEventListener('click', () => {
       this.tournamentNames = ['Alex', 'Sam', 'Jordan', 'Taylor']
@@ -3158,7 +3855,7 @@ export class MotionPartyApp {
       })
     })
     wrap.querySelector('[data-csel="all"]')?.addEventListener('click', () => {
-      this.circuitSelected = new Set(GAME_ORDER)
+      this.circuitSelected = new Set(this.filteredGames())
       this.renderUI()
     })
     wrap.querySelector('[data-csel="none"]')?.addEventListener('click', () => {
@@ -3177,9 +3874,24 @@ export class MotionPartyApp {
     wrap.querySelector<HTMLInputElement>('[data-toggle="lowImpact"]')?.addEventListener('change', (e) => {
       this.settingsStore.update({ lowImpact: (e.target as HTMLInputElement).checked })
     })
+    const tnameInp = wrap.querySelector<HTMLInputElement>('[data-tname]')
+    const genBtn = wrap.querySelector<HTMLButtonElement>('[data-act="gen-bracket"]')
+    tnameInp?.addEventListener('input', () => {
+      if (!genBtn) return
+      const pending = tnameInp.value.trim()
+      const effCount =
+        this.tournamentNames.length +
+        (pending && !this.tournamentNames.includes(pending) && this.tournamentNames.length < TOURNAMENT_MAX_PLAYERS ? 1 : 0)
+      genBtn.disabled = !(effCount >= TOURNAMENT_MIN_PLAYERS && selCount > 0)
+    })
     wrap.querySelector('[data-act="gen-bracket"]')?.addEventListener('click', () => {
-      if (!canStart) return
+      const pending = tnameInp?.value.trim() ?? ''
+      if (pending && this.tournamentNames.length < TOURNAMENT_MAX_PLAYERS && !this.tournamentNames.includes(pending)) {
+        this.tournamentNames.push(pending)
+      }
+      if (this.tournamentNames.length < TOURNAMENT_MIN_PLAYERS || selCount <= 0) return
       this.calibratedByName.clear()
+      this.lastTournamentMatchId = null
       const chosen = GAME_ORDER.filter((id) => this.circuitSelected.has(id))
       this.playMode = 'tournament'
       this.playerCount = 2
@@ -3770,25 +4482,34 @@ export class MotionPartyApp {
       this.go('home')
       return
     }
-    const g = GAMES[this.selectedGame]
+    const g = getGameMeta(this.selectedGame)
     const inCircuit = this.playMode === 'circuit' && this.circuit !== null
     const inTournament = this.playMode === 'tournament' && this.tournament !== null
+    const inEndless = this.endlessLoop && !inCircuit && !inTournament && !this.isOnline
+    const nextEndlessGame = inEndless ? this.peekNextEndlessGame(this.selectedGame) : null
+    const nextEndlessTitle = nextEndlessGame ? getGameMeta(nextEndlessGame).title : ''
+    const isPt = this.settings.language === 'pt'
     const activeTourMatch = inTournament ? getActiveMatch(this.tournament!) : null
+    // Use the match that was JUST played (not the next match if the last game completed a bracket slot!)
+    const playedTourMatch =
+      inTournament && this.lastTournamentMatchId
+        ? (this.tournament!.matches.find((m) => m.id === this.lastTournamentMatchId) ?? activeTourMatch)
+        : activeTourMatch
     const circuitDone = inCircuit && isCircuitFinished(this.circuit!)
 
     const p1Title = this.isOnline
       ? this.playerNameForLane('P1')
       : this.isVsCpu
         ? 'YOU'
-        : inTournament && activeTourMatch?.p1
-          ? activeTourMatch.p1
+        : inTournament && playedTourMatch?.p1
+          ? playedTourMatch.p1
           : 'P1'
     const p2Title = this.isOnline
       ? this.playerNameForLane('P2')
       : this.isVsCpu
         ? 'CPU'
-        : inTournament && activeTourMatch?.p2
-          ? activeTourMatch.p2
+        : inTournament && playedTourMatch?.p2
+          ? playedTourMatch.p2
           : 'P2'
 
     const pureSolo = this.isPureSolo && !inCircuit && !inTournament && !this.isOnline
@@ -3811,7 +4532,7 @@ export class MotionPartyApp {
 
     const fmtStats = (lane: Lane) =>
       Object.entries(res.stats[lane] ?? {})
-        .map(([k, v]) => `${k.replace(/([A-Z])/g, ' $1')}: ${v}`)
+        .map(([k, v]) => `${k.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase())}: ${v}`)
         .join(' · ')
 
     const wrap = document.createElement('div')
@@ -3847,7 +4568,7 @@ export class MotionPartyApp {
                     <div class="score-num tabular" style="margin:6px 0;">${res.scores.P1}</div>
                     <div style="font-size:13px;color:var(--muted);">${fmtStats('P1')}</div>
                   </div>
-                  <div class="name-card p2" style="${res.winner === 'P2' ? 'box-shadow:0 0 32px rgba(255,138,31,0.45);' : 'opacity:0.85;'}">
+                  <div class="name-card p2" style="${res.winner === 'P2' ? 'box-shadow:0 0 32px rgba(132,255,0,0.45);' : 'opacity:0.85;'}">
                     <div style="color:var(--p2);font-weight:900;letter-spacing:0.06em;">${p2Title}${res.winner === 'P2' ? ' · 🏆 WINNER' : ''}</div>
                     <div class="score-num tabular" style="margin:6px 0;">${res.scores.P2}</div>
                     <div style="font-size:13px;color:var(--muted);">${fmtStats('P2')}</div>
@@ -3877,18 +4598,47 @@ export class MotionPartyApp {
               : ''
           }
           ${
-            inTournament && activeTourMatch
-              ? `<div class="panel" style="text-align:left;">
+            inTournament && playedTourMatch
+              ? `<div class="panel" style="text-align:left;border-color:${playedTourMatch.winner ? 'var(--gold)' : 'var(--p1)'};">
                   <div class="row-between">
-                    <strong>${activeTourMatch.suddenDeath ? '⚡ Sudden Death Tiebreaker!' : `Tournament Match (${activeTourMatch.gameIndex} / ${activeTourMatch.games.length})`}</strong>
-                    <span class="tabular">${activeTourMatch.p1} ${activeTourMatch.scores.P1} – ${activeTourMatch.scores.P2} ${activeTourMatch.p2}</span>
+                    <strong>${
+                      playedTourMatch.winner
+                        ? `🏆 ${playedTourMatch.winner} Advances!`
+                        : playedTourMatch.suddenDeath
+                          ? '⚡ Sudden Death Tiebreaker!'
+                          : `Tournament Match (${playedTourMatch.gameIndex} / ${playedTourMatch.games.length})`
+                    }</strong>
+                    <span class="tabular">${playedTourMatch.p1} ${playedTourMatch.scores.P1} – ${playedTourMatch.scores.P2} ${playedTourMatch.p2}</span>
                   </div>
                 </div>`
               : ''
           }
 
           ${
-            !this.isOnline
+            inEndless
+              ? `<div class="panel" style="text-align:left;border-color:#10b981;background:rgba(16,185,129,0.08);">
+                  <div class="row-between">
+                    <strong style="color:#6ee7b7;">🔀 ${isPt ? `Ciclo Aleatório Infinito · Jogo #${this.endlessGamesPlayed}` : `Endless Random Loop · Game #${this.endlessGamesPlayed}`}</strong>
+                    <span class="tabular">${
+                      pureSolo
+                        ? isPt
+                          ? `${this.endlessGamesPlayed} jogados`
+                          : `${this.endlessGamesPlayed} played`
+                        : `${p1Title} ${this.endlessStandings.P1} – ${this.endlessStandings.P2} ${p2Title}`
+                    }</span>
+                  </div>
+                  <p style="margin:8px 0 0;color:var(--gold);font-weight:700;" data-endless-countdown>
+                    ${
+                      isPt
+                        ? `Sem mãos: próximo jogo aleatório (${nextEndlessTitle}) em 5 s…`
+                        : `Hands-free: next random game (${nextEndlessTitle}) in 5 s…`
+                    }
+                  </p>
+                </div>`
+              : ''
+          }
+          ${
+            !this.isOnline && !inTournament && !inEndless
               ? `<div style="margin:14px auto 4px;max-width:460px;padding:10px 14px;border-radius:12px;background:rgba(52,211,153,0.12);border:1.5px solid rgba(52,211,153,0.55);text-align:center;">
                   <div style="font-size:14px;font-weight:800;color:#34d399;margin-bottom:6px;">
                     ${t('handsFreePlayAgain')}
@@ -3914,12 +4664,14 @@ export class MotionPartyApp {
                      <button class="btn btn-danger" data-act="online-leave">Leave Room</button>`
                 : inTournament
                   ? `<button class="btn btn-primary" data-autofocus data-act="next-tournament">${
-                      activeTourMatch && !activeTourMatch.winner && activeTourMatch.gameIndex > 0
-                        ? activeTourMatch.suddenDeath
+                      playedTourMatch && !playedTourMatch.winner && playedTourMatch.gameIndex > 0
+                        ? playedTourMatch.suddenDeath
                           ? '⚡ Play Sudden Death!'
-                          : `Next Game (${activeTourMatch.gameIndex + 1}/${activeTourMatch.games.length})`
-                        : 'View Tournament Bracket'
+                          : `Next Game (${playedTourMatch.gameIndex + 1}/${playedTourMatch.games.length})`
+                        : '🏆 View Tournament Bracket'
                     }</button>`
+                  : inEndless
+                    ? `<button class="btn btn-primary" data-autofocus data-act="next-endless">🔀 ${isPt ? 'Próximo Jogo Aleatório' : 'Next Random Game'}</button>`
                   : inCircuit
                     ? `<button class="btn btn-primary" data-autofocus data-act="next-circuit">${circuitDone ? 'View Circuit Champions' : 'Next Game'}</button>`
                     : `<button class="btn btn-primary" data-autofocus data-act="rematch">Rematch</button>`
@@ -3927,12 +4679,16 @@ export class MotionPartyApp {
             ${
               this.isOnline
                 ? ''
-                : pureSolo
-                  ? `<button class="btn btn-accent" data-act="solo-vs-cpu">Challenge Computer (Vs CPU)</button>
-                     <button class="btn" data-act="change-game">Change Game</button>
-                     <button class="btn btn-danger" data-act="end">End Session</button>`
-                  : `<button class="btn" data-act="change-game">Change Game</button>
-                     <button class="btn btn-danger" data-act="end">End Session</button>`
+                : inTournament
+                  ? `<button class="btn btn-danger" data-act="end">Leave Tournament</button>`
+                  : inEndless
+                    ? `<button class="btn btn-danger" data-act="end">${isPt ? 'Terminar Sessão' : 'End Session'}</button>`
+                  : pureSolo
+                    ? `<button class="btn btn-accent" data-act="solo-vs-cpu">Challenge Computer (Vs CPU)</button>
+                       <button class="btn" data-act="change-game">Change Game</button>
+                       <button class="btn btn-danger" data-act="end">End Session</button>`
+                    : `<button class="btn" data-act="change-game">Change Game</button>
+                       <button class="btn btn-danger" data-act="end">End Session</button>`
             }
           </div>
         </div>
@@ -4026,7 +4782,61 @@ export class MotionPartyApp {
         }
       }, 1000)
     }
+    const advanceEndlessNow = () => {
+      this.clearCircuitAutoNext()
+      if (!this.endlessLoop) return
+      this.selectedGame = this.popNextEndlessGame(this.selectedGame)
+      this.renderTopStrip()
+      this.enterIntro('ready')
+    }
+    wrap.querySelector('[data-act="next-endless"]')?.addEventListener('click', advanceEndlessNow)
+    if (inEndless) {
+      this.circuitAutoNextSec = 5
+      this.circuitScreenEnteredMs = clock.now()
+      this.circuitGestureHoldMs = 0
+      this.circuitAdvanceFn = advanceEndlessNow
+
+      const panelEl = wrap.querySelector('.panel')
+      if (panelEl) {
+        const handPill = document.createElement('div')
+        handPill.style.cssText =
+          'margin:10px auto 4px;max-width:460px;padding:8px 14px;border-radius:12px;background:rgba(16,185,129,0.12);border:1.5px solid rgba(16,185,129,0.55);text-align:center;'
+        handPill.innerHTML = `
+          <div style="font-size:13px;font-weight:800;color:#6ee7b7;margin-bottom:5px;">
+            ${t('handsFreeContinue')}
+          </div>
+          <div style="height:6px;border-radius:4px;background:rgba(15,23,42,0.9);overflow:hidden;">
+            <div data-circuit-hand-bar style="height:100%;width:0%;background:#10b981;transition:width 60ms linear;"></div>
+          </div>
+        `
+        panelEl.insertBefore(handPill, panelEl.lastElementChild)
+      }
+
+      const gTitle = getGameMeta(this.selectedGame).title
+      const winVoice = pureSolo
+        ? `${gTitle}!`
+        : res.winner === 'P1'
+          ? `${this.isSolo ? 'Player 1' : this.playerNameForLane('P1')} — ${gTitle}!`
+          : res.winner === 'P2'
+            ? `${this.isSolo ? 'CPU' : this.playerNameForLane('P2')} — ${gTitle}!`
+            : `${gTitle}!`
+      this.audio.speak(t('voiceCircuitNext', { win: winVoice, next: nextEndlessTitle }))
+
+      this.circuitAutoNextTimer = window.setInterval(() => {
+        this.circuitAutoNextSec -= 1
+        const cdEl = wrap.querySelector('[data-endless-countdown]')
+        if (this.circuitAutoNextSec <= 0) {
+          advanceEndlessNow()
+        } else if (cdEl) {
+          cdEl.textContent = isPt
+            ? `Sem mãos: próximo jogo aleatório (${nextEndlessTitle}) em ${this.circuitAutoNextSec} s…`
+            : `Hands-free: next random game (${nextEndlessTitle}) in ${this.circuitAutoNextSec} s…`
+        }
+      }, 1000)
+    }
     wrap.querySelector('[data-act="change-game"]')?.addEventListener('click', () => {
+      this.endlessLoop = false
+      this.chooseFocusedSingle = false
       this.playMode = 'quick'
       this.go('choose')
     })
@@ -4528,6 +5338,7 @@ export class MotionPartyApp {
         this.circuit = commitCircuitMatch(this.circuit, this.currentMatchId, this.selectedGame, this.engine.result)
       }
       if (this.playMode === 'tournament' && this.tournament) {
+        this.lastTournamentMatchId = this.tournament.activeMatchId
         this.tournament = recordTournamentGame(this.tournament, this.engine.result)
       }
       this.go('result')

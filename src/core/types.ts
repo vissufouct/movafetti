@@ -91,12 +91,14 @@ export type GameId =
   | 'jump-tug'
   | 'cyber-hoverboard'
   | 'fruit-slice'
+  | 'goofy-dance'
+  | 'freeze-statue'
 
-/** All 13 playable games. */
+/** All 15 playable games. */
 export const GAME_ORDER: readonly GameId[] = [
   'pose-wall', 'laser-dodge', 'rhythm-strike', 'puppet-volley',
   'avatar-brawl', 'lava-circle', 'punch-lines', 'bug-smash', 'sky-juggle', 'pose-memory', 'jump-tug',
-  'cyber-hoverboard', 'fruit-slice',
+  'cyber-hoverboard', 'fruit-slice', 'goofy-dance', 'freeze-statue',
 ]
 
 /** Default 5-game classic circuit subset. */

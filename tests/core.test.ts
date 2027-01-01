@@ -11,6 +11,7 @@ import { evaluateMoveDetector, extractFeatureRow, summarizeClip } from '../src/c
 import { getGameMeta, getLanguage, getUiStrings, setLanguage, t } from '../src/core/i18n'
 import { ReadinessController } from '../src/core/readiness'
 import { VrSwipeDetector } from '../src/core/vr-nav'
+import { RandomLoopTelemetry } from '../src/core/telemetry'
 import { advanceCircuit, circuitChampion, commitCircuitMatch, createCircuit, isCircuitFinished } from '../src/core/session'
 import { toDisplayPose } from '../src/core/landmarks'
 import { buildSyntheticPose, SYNTH_H, SYNTH_W } from '../src/providers/synthetic'
@@ -627,5 +628,42 @@ suite('Accuracy Lab engines ($0 local)', () => {
       }
     }
     expect(sawBothWarning).toBe(true)
+  })
+
+  it('RandomLoopTelemetry silently collects per-match metrics, auto-flags issues, and builds a clean JSON report', () => {
+    const tel = new RandomLoopTelemetry({
+      playerCount: 2,
+      soloMode: 'pure',
+      difficulty: 'standard',
+      lowImpact: false,
+      practiceBeforeGame: true,
+      language: 'en',
+      modelVariant: 'lite',
+      perGameSec: 60,
+      gamesInPool: ['laser-dodge', 'goofy-dance'],
+      viewport: { w: 1280, h: 800, dpr: 2 },
+      cameraFrame: { w: 640, h: 480 },
+    })
+    expect(tel.hasData()).toBe(false)
+    tel.beginMatch('laser-dodge', 4.2, false, { P1: makeTestCalibration('P1'), P2: makeTestCalibration('P2') })
+    tel.sampleTick({ nowMs: 1000, renderFps: 60, poseHz: 30, inferenceMs: 12, poseAgeMs: 18, p1Valid: true, p2Valid: true, droppedSamples: 0, qualityTier: 0, pauseReasons: [] })
+    tel.sampleTick({ nowMs: 1600, renderFps: 58, poseHz: 28, inferenceMs: 14, poseAgeMs: 22, p1Valid: true, p2Valid: true, droppedSamples: 0, qualityTier: 0, pauseReasons: [] })
+    tel.recordMatchResult({ winner: 'P1', reason: 'P1 survived', scores: { P1: 3, P2: 1 }, stats: { P1: { dodges: 8 }, P2: { dodges: 5 } } }, { P1: 2, P2: 0 })
+
+    // Second match aborted mid-game with low P2 tracking
+    tel.beginMatch('goofy-dance', 3.0, true, { P1: makeTestCalibration('P1') })
+    for (let i = 0; i < 4; i++) {
+      tel.sampleTick({ nowMs: 3000 + i * 600, renderFps: 55, poseHz: 26, inferenceMs: 16, poseAgeMs: 30, p1Valid: true, p2Valid: false, droppedSamples: 1, qualityTier: 0, pauseReasons: ['lane-lost'] })
+    }
+    const report = tel.buildReport()
+    expect(report.schemaVersion).toBe('1.0')
+    expect(report.summary.gamesStarted).toBe(2)
+    expect(report.summary.gamesCompleted).toBe(1)
+    expect(report.summary.gamesAbortedMidMatch).toBe(1)
+    expect(report.summary.standings).toEqual({ P1: 2, P2: 0 })
+    expect(report.summary.flaggedGames.length).toBe(1)
+    expect(report.summary.flaggedGames[0].gameId).toBe('goofy-dance')
+    expect(report.summary.flaggedGames[0].flags).toContain('aborted-mid-match')
+    expect(report.summary.flaggedGames[0].flags).toContain('manual-start-used')
   })
 })

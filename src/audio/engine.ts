@@ -323,6 +323,8 @@ export class AudioEngine {
       'jump-tug': { bpm: 146, bass: [98, 98, 116.5, 130.8], lead: [392, 466.2, 523.3, 587.3, 523.3, 466.2, 392, 587.3], wave: 'square', kick: [0, 2, 4, 6], hat: true },
       'cyber-hoverboard': { bpm: 132, bass: [87.3, 110, 130.8, 146.8], lead: [523.3, 659.3, 784, 659.3, 587.3, 659.3, 523.3, 440], wave: 'sawtooth', kick: [0, 2, 4, 6], hat: true },
       'fruit-slice': { bpm: 138, bass: [146.8, 146.8, 174.6, 196], lead: [587.3, 659.3, 784, 880, 784, 659.3, 587.3, 523.3], wave: 'triangle', kick: [0, 2, 4, 6], hat: true },
+      'goofy-dance': { bpm: 124, bass: [130.8, 164.8, 196, 220], lead: [523.3, 659.3, 784, 659.3, 880, 784, 659.3, 587.3], wave: 'triangle', kick: [0, 2, 4, 6], hat: true },
+      'freeze-statue': { bpm: 136, bass: [110, 110, 130.8, 146.8], lead: [440, 0, 523.3, 587.3, 659.3, 0, 587.3, 523.3], wave: 'square', kick: [0, 2, 4, 6], hat: true },
     }
 
     const theme = themes[gameId]

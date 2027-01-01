@@ -2,7 +2,7 @@ import type { GameId } from './types'
 
 export type GameMeta = {
   id: GameId
-  key: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10' | 'G11' | 'G12' | 'G13' | 'G14' | 'G15'
+  key: 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10' | 'G11' | 'G12' | 'G13' | 'G14' | 'G15' | 'G16' | 'G17'
   title: string
   action: string
   finish: string
@@ -156,6 +156,28 @@ export const GAMES: Record<GameId, GameMeta> = {
     instruction: 'Swipe your hands like neon katanas to slice flying fruit into halves and rack up combos, but never slice a bomb!',
     lowImpactNote: 'Gentle hand sweeps slice fruit with no speed threshold.',
     practicePrompt: 'Swipe either hand across the screen.',
+  },
+  'goofy-dance': {
+    id: 'goofy-dance',
+    key: 'G16',
+    title: 'Groove Goof',
+    action: 'Watch the goofy dance, remember it & keep your Groove Bar up!',
+    finish: '60 s dance memory',
+    intensity: 'Moderate',
+    instruction: 'Watch the silly dance combo, then perform each move from memory at your own pace! Your Groove Bar grows as you nail moves and drains if you hesitate.',
+    lowImpactNote: 'Replaces squats with fun standing arm moves.',
+    practicePrompt: 'Strike a goofy dance pose with your arms up or out!',
+  },
+  'freeze-statue': {
+    id: 'freeze-statue',
+    key: 'G17',
+    title: 'Freeze Statue',
+    action: 'Sprint on Green Light — freeze completely still on Red Light!',
+    finish: 'First to 100% or 60 s',
+    intensity: 'High',
+    instruction: 'Pump your arms and run in place during Green Light to race toward the finish line. When the Guard Eye snaps Red, freeze like a statue or get zapped back!',
+    lowImpactNote: 'Pump only your arms on Green Light — no running or jumping needed.',
+    practicePrompt: 'Pump your arms fast, then freeze still!',
   },
 }
 

@@ -6,7 +6,7 @@ import type { FrameInput, GameId, JointName, Lane } from '../core/types'
 import { LANES } from '../core/types'
 import { GAMES } from '../core/strings'
 import type { CalStatus, SpotLockState } from '../core/calibration'
-import { getSpotLockMessage, localizeCue, t } from '../core/i18n'
+import { getGameMeta, getLanguage, getSpotLockMessage, localizeCue, t } from '../core/i18n'
 import type { ReadyState } from '../core/readiness'
 import type { LaserState } from '../games/laser-dodge'
 import { LASER_TUNING } from '../games/laser-dodge'
@@ -34,6 +34,10 @@ import type { DepthRushLaneState, DepthRushState, RushEntity } from '../games/de
 import { DEPTH_RUSH_TUNING } from '../games/depth-rush'
 import type { BladePoint, FruitState } from '../games/fruit-slice'
 import { FRUIT_SPECS, FRUIT_TUNING } from '../games/fruit-slice'
+import type { GoofyDanceState } from '../games/goofy-dance'
+import { GOOFY_DANCE_TUNING, grooveMultiplier } from '../games/goofy-dance'
+import type { FreezeStatueState } from '../games/freeze-statue'
+import { FREEZE_STATUE_TUNING } from '../games/freeze-statue'
 
 const P1_COLOR = '#22e5ff'
 const P2_COLOR = '#84ff00'
@@ -404,40 +408,55 @@ export function drawCentreDivider(ctx: CanvasRenderingContext2D, rect: ContentRe
   ctx.restore()
 }
 
-/** Draw a player's display-bridged skeleton (used in test mode, setup, calibration, and Copycat). */
+/** Draw a player's glowing neon display-bridged silhouette (live camera & test mode). */
 export function drawLiveSkeleton(
   ctx: CanvasRenderingContext2D,
   rect: ContentRect,
   frame: FrameInput | null,
   lane: Lane,
   color: string,
-  alpha = 0.9,
+  alpha = 0.85,
 ) {
   const pf = frame?.players[lane]
   if (!pf) return
   ctx.save()
-  ctx.globalAlpha = alpha
   ctx.strokeStyle = color
   ctx.fillStyle = color
-  ctx.lineWidth = Math.max(3, 5 * rect.scale)
   ctx.lineCap = 'round'
-  for (const [a, b] of BONES) {
-    const ja = pf.display[a]
-    const jb = pf.display[b]
-    if (!ja.ok || !jb.ok) continue
-    const pa = toScreen(rect, ja)
-    const pb = toScreen(rect, jb)
-    ctx.beginPath()
-    ctx.moveTo(pa.x, pa.y)
-    ctx.lineTo(pb.x, pb.y)
-    ctx.stroke()
+  ctx.lineJoin = 'round'
+
+  const drawBones = () => {
+    for (const [a, b] of BONES) {
+      const ja = pf.display[a]
+      const jb = pf.display[b]
+      if (!ja.ok || !jb.ok) continue
+      const pa = toScreen(rect, ja)
+      const pb = toScreen(rect, jb)
+      ctx.beginPath()
+      ctx.moveTo(pa.x, pa.y)
+      ctx.lineTo(pb.x, pb.y)
+      ctx.stroke()
+    }
+    if (pf.display.nose.ok) {
+      const n = toScreen(rect, pf.display.nose)
+      ctx.beginPath()
+      ctx.arc(n.x, n.y, Math.max(10, 18 * rect.scale), 0, Math.PI * 2)
+      ctx.stroke()
+    }
   }
-  if (pf.display.nose.ok) {
-    const n = toScreen(rect, pf.display.nose)
-    ctx.beginPath()
-    ctx.arc(n.x, n.y, Math.max(8, 16 * rect.scale), 0, Math.PI * 2)
-    ctx.stroke()
-  }
+
+  // Soft outer neon silhouette aura
+  ctx.globalAlpha = alpha * 0.28
+  ctx.lineWidth = Math.max(12, 20 * rect.scale)
+  drawBones()
+
+  // Crisp glowing inner neon outline
+  ctx.globalAlpha = alpha
+  ctx.shadowColor = color
+  ctx.shadowBlur = 14
+  ctx.lineWidth = Math.max(3.5, 5.5 * rect.scale)
+  drawBones()
+
   ctx.restore()
 }
 
@@ -1068,6 +1087,8 @@ function activeJointsForGame(gameId: GameId, lowImpact: boolean): readonly Joint
       return ['lWrist', 'rWrist']
     case 'pose-wall':
     case 'pose-memory':
+    case 'goofy-dance':
+    case 'freeze-statue':
       return lowImpact
         ? ['lElbow', 'rElbow', 'lWrist', 'rWrist']
         : ['lElbow', 'rElbow', 'lWrist', 'rWrist', 'lKnee', 'rKnee', 'lAnkle', 'rAnkle']
@@ -1207,22 +1228,30 @@ export function drawGameOverlay(
   // Subtle projected floor play-zone rectangles so players stay inside their safe area
   drawProjectedPlayZones(ctx, rect, frame, calibrations, Boolean(rc.soloHud?.pureSolo), gameId)
 
-  // In test mode always draw live skeletons so the tester sees exact joint positions;
-  // in live camera mode the real person is visible so we only draw game-specific overlays.
-  if (isTestMode) {
-    drawLiveSkeleton(ctx, rect, frame, 'P1', P1_COLOR, 0.55)
-    if (!rc.soloHud?.pureSolo) drawLiveSkeleton(ctx, rect, frame, 'P2', P2_COLOR, 0.55)
-  }
+  // Always draw glowing neon player silhouettes around live tracked players (P1 Cyan, P2 Neon Lime),
+  // EXCEPT during Groove Goof's Watch phase so players focus purely on the dance instructor!
+  const hidePlayerOverlay =
+    gameId === 'goofy-dance' && (state as GoofyDanceState)?.phase === 'watch'
+  if (!hidePlayerOverlay) {
+    const skelAlpha = isTestMode ? 0.65 : 0.78
+    const remoteLane = rc.online ? (rc.online.localLane === 'P1' ? 'P2' : 'P1') : null
+    if (remoteLane !== 'P1') {
+      drawLiveSkeleton(ctx, rect, frame, 'P1', P1_COLOR, skelAlpha)
+    }
+    if (!rc.soloHud?.pureSolo && remoteLane !== 'P2') {
+      drawLiveSkeleton(ctx, rect, frame, 'P2', P2_COLOR, skelAlpha)
+    }
 
-  // Uniform tracked-joint circles around every valid active point for this game
-  const lowImpact = Boolean((state as { config?: { lowImpact?: boolean } })?.config?.lowImpact)
-  const volleyHit =
-    gameId === 'puppet-volley' &&
-    (state as VolleyState).lastHit &&
-    (state as VolleyState).timeMs - (state as VolleyState).lastHit!.atMs < 240
-      ? (state as VolleyState).lastHit
-      : null
-  drawTrackedJointCircles(ctx, rect, frame, gameId, calibrations, lowImpact, volleyHit)
+    // Uniform tracked-joint circles around every valid active point for this game
+    const lowImpact = Boolean((state as { config?: { lowImpact?: boolean } })?.config?.lowImpact)
+    const volleyHit =
+      gameId === 'puppet-volley' &&
+      (state as VolleyState).lastHit &&
+      (state as VolleyState).timeMs - (state as VolleyState).lastHit!.atMs < 240
+        ? (state as VolleyState).lastHit
+        : null
+    drawTrackedJointCircles(ctx, rect, frame, gameId, calibrations, lowImpact, volleyHit)
+  }
 
   switch (gameId) {
     case 'pose-wall':
@@ -1263,6 +1292,12 @@ export function drawGameOverlay(
       break
     case 'fruit-slice':
       drawFruitSlice(ctx, rect, state as FruitState, calibrations)
+      break
+    case 'goofy-dance':
+      drawGoofyDance(ctx, rect, state as GoofyDanceState)
+      break
+    case 'freeze-statue':
+      drawFreezeStatue(ctx, rect, state as FreezeStatueState, frame)
       break
   }
 
@@ -3551,6 +3586,532 @@ function drawFruitSlice(
     GAMES['fruit-slice'].title,
     `${st.lanes.P1.score} PTS`,
     `${st.lanes.P2.score} PTS`,
+    `0:${String(remS).padStart(2, '0')}`,
+  )
+}
+
+function drawGoofyDance(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  st: GoofyDanceState,
+) {
+  drawCentreDivider(ctx, rect)
+  const durMs = st.config.timeLimitMs ?? GOOFY_DANCE_TUNING.durationMs
+  const minLeftMs = Math.max(0, GOOFY_DANCE_TUNING.minMimicMs - st.mimicTimeMs)
+  const remMs = Math.max(durMs - st.timeMs, minLeftMs)
+  const remS = Math.max(0, Math.ceil(remMs / 1000))
+  const isPt = getLanguage() === 'pt'
+  const phaseElapsed = st.timeMs - st.phaseStartMs
+
+  if (st.phase === 'watch') {
+    const showMs = GOOFY_DANCE_TUNING.moveShowMs[st.config.difficulty]
+    const exactStep = phaseElapsed / showMs
+    const idx = Math.min(st.routine.length - 1, Math.floor(exactStep))
+    const prevIdx = Math.max(0, idx - 1)
+    const stepFrac = exactStep - Math.floor(exactStep)
+    // Smooth fluid transition over the first 35% of each move (rubber-hose feel!)
+    const rawBlend = Math.min(1, stepFrac / 0.35)
+    const blend = rawBlend < 0.5 ? 2 * rawBlend * rawBlend : 1 - Math.pow(-2 * rawBlend + 2, 2) / 2
+    const curMove = st.routine[idx]
+    const prevMove = st.routine[prevIdx]
+    const moveName = isPt ? curMove.ptName : curMove.name
+
+    // Interpolate circular angles + layer continuous funky wobble & per-move flapping!
+    const lerpDeg = (a: number | undefined, b: number | undefined, t: number) => {
+      const aa = a ?? 90
+      const bb = b ?? aa
+      const diff = ((((bb - aa) % 360) + 540) % 360) - 180
+      return aa + diff * t
+    }
+    const w1 = Math.sin(st.timeMs * 0.011)
+    const w2 = Math.cos(st.timeMs * 0.016)
+    const flap = curMove.signature.includes('chicken') ? Math.sin(st.timeMs * 0.022) * 26 : Math.sin(st.timeMs * 0.014) * 14
+    const blendedDesc = {
+      torso: lerpDeg(prevMove.desc.torso, curMove.desc.torso, blend) + w1 * 10,
+      lUpperArm: lerpDeg(prevMove.desc.lUpperArm, curMove.desc.lUpperArm, blend) + flap,
+      lForearm: lerpDeg(prevMove.desc.lForearm, curMove.desc.lForearm, blend) + flap * 1.2 + w2 * 12,
+      rUpperArm: lerpDeg(prevMove.desc.rUpperArm, curMove.desc.rUpperArm, blend) - flap,
+      rForearm: lerpDeg(prevMove.desc.rForearm, curMove.desc.rForearm, blend) - flap * 1.2 - w2 * 12,
+      lThigh: lerpDeg(prevMove.desc.lThigh, curMove.desc.lThigh, blend) + w1 * 10,
+      lShin: lerpDeg(prevMove.desc.lShin, curMove.desc.lShin, blend) - w1 * 8,
+      rThigh: lerpDeg(prevMove.desc.rThigh, curMove.desc.rThigh, blend) + w1 * 10,
+      rShin: lerpDeg(prevMove.desc.rShin, curMove.desc.rShin, blend) - w1 * 8,
+    }
+
+    // Center disco spotlight & Goofy Instructor Avatar
+    const cx = rect.x + rect.w / 2
+    const cy = rect.y + rect.h * 0.56
+    ctx.save()
+    const spot = ctx.createRadialGradient(cx, cy, 12, cx, cy, rect.h * 0.44)
+    spot.addColorStop(0, `${curMove.color}44`)
+    spot.addColorStop(1, 'rgba(8, 13, 24, 0)')
+    ctx.fillStyle = spot
+    ctx.fillRect(rect.x, rect.y + rect.h * 0.12, rect.w, rect.h * 0.88)
+
+    // Bouncy instructor card behind avatar
+    const cardW = Math.min(rect.w * 0.46, 440)
+    const cardH = rect.h * 0.62
+    ctx.fillStyle = 'rgba(8, 13, 26, 0.84)'
+    ctx.strokeStyle = curMove.color
+    ctx.shadowColor = curMove.color
+    ctx.shadowBlur = 20
+    ctx.lineWidth = 4
+    ctx.beginPath()
+    ctx.roundRect(cx - cardW / 2, cy - cardH * 0.46, cardW, cardH, 24)
+    ctx.fill()
+    ctx.stroke()
+    ctx.shadowBlur = 0
+
+    // Draw the wobbly, fluid goofy move silhouette using buildSkeleton
+    const fw = rect.w / rect.scale
+    const fh = rect.h / rect.scale
+    const swayX = Math.sin(st.timeMs * 0.0085) * 18
+    const bounceY = Math.abs(Math.sin(st.timeMs * 0.013)) * 12
+    const skel = buildSkeleton(blendedDesc, standardDimsForHeight(fh * 0.46), {
+      x: fw * 0.5 + swayX,
+      y: fh * 0.6 + bounceY,
+    })
+    ctx.strokeStyle = curMove.color
+    ctx.shadowColor = curMove.color
+    ctx.shadowBlur = 14
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = Math.max(8, 11 * rect.scale)
+    for (const [a, b] of BONES) {
+      const pa = toScreen(rect, skel[a])
+      const pb = toScreen(rect, skel[b])
+      ctx.beginPath()
+      ctx.moveTo(pa.x, pa.y)
+      ctx.lineTo(pb.x, pb.y)
+      ctx.stroke()
+    }
+    const headP = toScreen(rect, skel.nose)
+    const hr = Math.max(22, 32 * rect.scale)
+    ctx.save()
+    ctx.translate(headP.x, headP.y)
+    ctx.rotate(w1 * 0.14)
+    ctx.fillStyle = '#071124'
+    ctx.beginPath()
+    ctx.arc(0, 0, hr, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+
+    // Expressive cartoon face: wide excited O O eyes on Disco Point, happy ^^ laughing eyes otherwise!
+    ctx.shadowBlur = 8
+    ctx.lineWidth = Math.max(2.5, hr * 0.12)
+    for (const side of [-1, 1] as const) {
+      ctx.beginPath()
+      ctx.arc(side * hr * 0.34, -hr * 0.36, hr * 0.2, Math.PI * 1.15, Math.PI * 1.85)
+      ctx.stroke()
+    }
+    if (curMove.signature.includes('hi-diag')) {
+      for (const side of [-1, 1] as const) {
+        ctx.beginPath()
+        ctx.arc(side * hr * 0.34, -hr * 0.06, hr * 0.2, 0, Math.PI * 2)
+        ctx.stroke()
+        ctx.fillStyle = curMove.color
+        ctx.beginPath()
+        ctx.arc(side * hr * 0.34 + hr * 0.05, -hr * 0.06, hr * 0.075, 0, Math.PI * 2)
+        ctx.fill()
+      }
+    } else {
+      for (const side of [-1, 1] as const) {
+        ctx.beginPath()
+        ctx.arc(side * hr * 0.34, -hr * 0.02, hr * 0.19, Math.PI * 1.1, Math.PI * 1.9)
+        ctx.stroke()
+      }
+    }
+    ctx.beginPath()
+    ctx.arc(0, hr * 0.2, hr * 0.42, 0.12 * Math.PI, 0.88 * Math.PI)
+    ctx.closePath()
+    ctx.stroke()
+    ctx.restore()
+
+    // Curved neon motion speed-arcs near hands during fast moves
+    const lwP = toScreen(rect, skel.lWrist)
+    const rwP = toScreen(rect, skel.rWrist)
+    ctx.save()
+    ctx.globalAlpha = 0.65
+    ctx.lineWidth = Math.max(2, 3 * rect.scale)
+    ctx.beginPath()
+    ctx.arc(lwP.x + 8, lwP.y + 8, 22 * rect.scale, 0.3, 1.35)
+    ctx.stroke()
+    ctx.beginPath()
+    ctx.arc(rwP.x - 8, rwP.y + 8, 22 * rect.scale, 1.85, 2.9)
+    ctx.stroke()
+    ctx.restore()
+
+    // Move timeline pills at top-center
+    const pillW = Math.min(72, (rect.w * 0.72) / st.routine.length - 8)
+    const totalW = st.routine.length * (pillW + 8) - 8
+    const startX = cx - totalW / 2
+    const pillY = rect.y + rect.h * 0.165
+    for (let i = 0; i < st.routine.length; i++) {
+      const mv = st.routine[i]
+      const active = i === idx
+      const px = startX + i * (pillW + 8)
+      ctx.fillStyle = active ? `${mv.color}44` : 'rgba(15, 23, 42, 0.88)'
+      ctx.strokeStyle = active ? mv.color : 'rgba(148, 163, 184, 0.4)'
+      ctx.lineWidth = active ? 3.5 : 1.8
+      ctx.beginPath()
+      ctx.roundRect(px, pillY, pillW, 44, 12)
+      ctx.fill()
+      ctx.stroke()
+      ctx.font = '900 22px system-ui, sans-serif'
+      ctx.fillStyle = '#ffffff'
+      ctx.fillText(mv.emoji, px + pillW / 2, pillY + 23)
+    }
+
+    drawCuePill(
+      ctx,
+      rect,
+      cx,
+      rect.y + rect.h * 0.9,
+      `${isPt ? '👀 MEMORIZA' : '👀 WATCH'} ${idx + 1}/${st.routine.length}: ${curMove.emoji} ${moveName.toUpperCase()}`,
+      curMove.color,
+    )
+    ctx.restore()
+  } else if (st.phase === 'dance') {
+    for (const lane of activeLanes()) {
+      const ls = st.lanes[lane]
+      const laneColor = lane === 'P1' ? P1_COLOR : P2_COLOR
+      const lx0 = activeSoloHud?.pureSolo ? rect.x + 12 : lane === 'P1' ? rect.x + 12 : rect.x + rect.w / 2 + 12
+      const lx1 = activeSoloHud?.pureSolo ? rect.x + rect.w - 12 : lane === 'P1' ? rect.x + rect.w / 2 - 12 : rect.x + rect.w - 12
+      const lcx = (lx0 + lx1) / 2
+
+      // 1. Live Growing / Lowering Vertical GROOVE BAR along outer edge of lane!
+      const barW = Math.max(26, Math.round(rect.w * 0.024))
+      const barH = rect.h * 0.66
+      const barX = lane === 'P1' ? lx0 + 12 : lx1 - barW - 12
+      const barY = rect.y + rect.h * 0.2
+      const pct = Math.max(0, Math.min(1, ls.meter / 100))
+      const fillH = barH * pct
+      const mult = grooveMultiplier(ls.meter)
+      const barCol = ls.meter >= 75 ? GOLD : ls.meter >= 40 ? laneColor : RED
+
+      ctx.save()
+      ctx.fillStyle = 'rgba(8, 13, 24, 0.88)'
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)'
+      ctx.lineWidth = 2.5
+      ctx.beginPath()
+      ctx.roundRect(barX, barY, barW, barH, barW / 2)
+      ctx.fill()
+      ctx.stroke()
+
+      // Fever threshold line (75%)
+      const feverY = barY + barH * 0.25
+      ctx.strokeStyle = 'rgba(255, 216, 77, 0.65)'
+      ctx.setLineDash([4, 3])
+      ctx.lineWidth = 2
+      ctx.beginPath()
+      ctx.moveTo(barX - 4, feverY)
+      ctx.lineTo(barX + barW + 4, feverY)
+      ctx.stroke()
+      ctx.setLineDash([])
+
+      // Glowing dynamic fill
+      if (fillH > 2) {
+        ctx.fillStyle = barCol
+        ctx.shadowColor = barCol
+        ctx.shadowBlur = ls.meter >= 75 ? 18 : 10
+        ctx.beginPath()
+        ctx.roundRect(barX + 3, barY + barH - fillH + 3, barW - 6, Math.max(4, fillH - 6), (barW - 6) / 2)
+        ctx.fill()
+        ctx.shadowBlur = 0
+      }
+
+      // Live growing (▲) / lowering (▼) indicator & multiplier pill
+      const trend = ls.meterTrend > 1.5 ? '▲' : ls.meterTrend < -1.5 ? '▼' : '●'
+      ctx.fillStyle = barCol
+      ctx.font = `900 ${Math.max(14, Math.round(barW * 0.62))}px system-ui, sans-serif`
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(ls.meter >= 75 ? '🔥2×' : `${mult.toFixed(1)}×`, barX + barW / 2, barY - 16)
+      ctx.fillText(`${trend}${Math.round(ls.meter)}%`, barX + barW / 2, barY + barH + 18)
+      ctx.restore()
+
+      // 2. Per-lane memory step slots (completed ✓ | current pulsing ? with hold fill | upcoming ?)
+      const slotW = Math.min(54, (lx1 - lx0 - 80) / st.routine.length - 6)
+      const totalSlotW = st.routine.length * (slotW + 6) - 6
+      const sx0 = lcx - totalSlotW / 2
+      const sy = rect.y + rect.h * 0.16
+      for (let i = 0; i < st.routine.length; i++) {
+        const mv = st.routine[i]
+        const done = i < ls.stepIndex
+        const cur = i === ls.stepIndex && !ls.roundDone
+        const sx = sx0 + i * (slotW + 6)
+        ctx.save()
+        ctx.fillStyle = done ? 'rgba(52, 211, 153, 0.28)' : cur ? 'rgba(255, 216, 77, 0.22)' : 'rgba(15, 23, 42, 0.85)'
+        ctx.strokeStyle = done ? '#34d399' : cur ? GOLD : 'rgba(148, 163, 184, 0.35)'
+        ctx.lineWidth = cur ? 3.5 : 2
+        ctx.beginPath()
+        ctx.roundRect(sx, sy, slotW, 40, 10)
+        ctx.fill()
+        ctx.stroke()
+        if (cur && ls.holdMs > 0) {
+          const hp = Math.min(1, ls.holdMs / GOOFY_DANCE_TUNING.holdMs)
+          ctx.fillStyle = 'rgba(52, 211, 153, 0.45)'
+          ctx.beginPath()
+          ctx.roundRect(sx + 2, sy + 2, (slotW - 4) * hp, 36, 8)
+          ctx.fill()
+        }
+        ctx.fillStyle = done ? '#34d399' : cur ? GOLD : '#94a3b8'
+        ctx.font = '900 18px system-ui, sans-serif'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(done ? mv.emoji : '?', sx + slotW / 2, sy + 21)
+        ctx.restore()
+      }
+
+      // 3. Feedback popup or status pill
+      if (ls.lastFeedback && st.timeMs - ls.lastFeedback.atMs < 950) {
+        drawCuePill(ctx, rect, lcx, rect.y + rect.h * 0.29, ls.lastFeedback.text, ls.lastFeedback.color)
+      } else if (ls.roundDone) {
+        drawCuePill(ctx, rect, lcx, rect.y + rect.h * 0.29, isPt ? '🎉 SEQUÊNCIA COMPLETA!' : '🎉 COMBO CLEARED!', GOLD)
+      } else {
+        drawCuePill(
+          ctx,
+          rect,
+          lcx,
+          rect.y + rect.h * 0.29,
+          isPt ? `🕺 PASSO ${ls.stepIndex + 1}/${st.routine.length}!` : `🕺 MOVE ${ls.stepIndex + 1}/${st.routine.length}!`,
+          laneColor,
+        )
+      }
+    }
+  } else {
+    drawCuePill(
+      ctx,
+      rect,
+      rect.x + rect.w / 2,
+      rect.y + rect.h * 0.5,
+      isPt ? `🎉 RONDA ${st.round} COMPLETA! NOVA DANÇA…` : `🎉 ROUND ${st.round} CLEAR! NEW DANCE COMING…`,
+      GOLD,
+    )
+  }
+
+  drawTopHud(
+    ctx,
+    rect,
+    getGameMeta('goofy-dance').title,
+    `${Math.round(st.lanes.P1.score)}`,
+    `${Math.round(st.lanes.P2.score)}`,
+    `${isPt ? 'R' : 'R'}${st.round} · 0:${String(remS).padStart(2, '0')}`,
+  )
+}
+
+function drawFreezeStatue(
+  ctx: CanvasRenderingContext2D,
+  rect: ContentRect,
+  st: FreezeStatueState,
+  frame: FrameInput | null,
+) {
+  drawCentreDivider(ctx, rect)
+  const durMs = st.config.timeLimitMs ?? FREEZE_STATUE_TUNING.durationMs
+  const remS = Math.max(0, Math.ceil((durMs - st.timeMs) / 1000))
+  const isPt = getLanguage() === 'pt'
+  const cx = rect.x + rect.w / 2
+
+  // 1. Giant Animated Neon Guard Eye at top-center!
+  const eyeY = rect.y + rect.h * 0.23
+  const eyeRx = Math.max(46, Math.min(82, rect.w * 0.068))
+  const eyeRy = st.phase === 'green' ? eyeRx * 0.14 : st.phase === 'warn' ? eyeRx * 0.36 : eyeRx * 0.56
+  const eyeCol = st.phase === 'green' ? '#34d399' : st.phase === 'warn' ? GOLD : RED
+
+  ctx.save()
+  // Sweeping red scanner cone during RED LIGHT!
+  if (st.phase === 'red') {
+    const scan = Math.sin(st.timeMs * 0.005) * rect.w * 0.34
+    const grad = ctx.createLinearGradient(cx, eyeY, cx + scan, rect.y + rect.h)
+    grad.addColorStop(0, 'rgba(255, 51, 85, 0.34)')
+    grad.addColorStop(1, 'rgba(255, 51, 85, 0.04)')
+    ctx.fillStyle = grad
+    ctx.beginPath()
+    ctx.moveTo(cx, eyeY)
+    ctx.lineTo(cx + scan - rect.w * 0.26, rect.y + rect.h)
+    ctx.lineTo(cx + scan + rect.w * 0.26, rect.y + rect.h)
+    ctx.closePath()
+    ctx.fill()
+  }
+
+  // Eye backing & outer lid
+  ctx.fillStyle = 'rgba(8, 13, 24, 0.92)'
+  ctx.strokeStyle = eyeCol
+  ctx.shadowColor = eyeCol
+  ctx.shadowBlur = st.phase === 'red' ? 24 : 14
+  ctx.lineWidth = 4
+  ctx.beginPath()
+  ctx.ellipse(cx, eyeY, eyeRx, eyeRy, 0, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.stroke()
+
+  if (st.phase !== 'green') {
+    const pupilX = cx + (st.phase === 'red' ? Math.sin(st.timeMs * 0.005) * eyeRx * 0.35 : 0)
+    const pupilR = st.phase === 'red' ? eyeRy * 0.56 : eyeRy * 0.45
+    ctx.fillStyle = eyeCol
+    ctx.beginPath()
+    ctx.arc(pupilX, eyeY, pupilR, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.fillStyle = '#071124'
+    ctx.beginPath()
+    ctx.arc(pupilX, eyeY, pupilR * 0.42, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  ctx.restore()
+
+  drawCuePill(
+    ctx,
+    rect,
+    cx,
+    eyeY + eyeRx * 0.82,
+    st.phase === 'green'
+      ? isPt
+        ? '🟢 VERDE · CORRE!'
+        : '🟢 GREEN LIGHT · RUN!'
+      : st.phase === 'warn'
+        ? isPt
+          ? '🟡 ATENÇÃO…'
+          : '🟡 SLOW DOWN…'
+        : isPt
+          ? '🔴 VERMELHO · CONGELA!'
+          : '🔴 RED LIGHT · FREEZE!',
+    eyeCol,
+  )
+
+  // 2. Per-lane Caught Impact FX + Live Race Progress Tracks at bottom
+  const trackX0 = rect.x + rect.w * 0.08
+  const trackW = rect.w * 0.84
+  const trackBaseY = rect.y + rect.h * 0.88
+
+  // Mini running stick-figure avatar helper for the race progress bar
+  const drawMiniRunner = (
+    rx: number,
+    ry: number,
+    color: string,
+    running: boolean,
+    caught: boolean,
+    phaseOff: number,
+  ) => {
+    const h = Math.max(22, rect.h * 0.036)
+    const stride = running ? Math.sin(st.timeMs * 0.022 + phaseOff) : 0
+    const bob = running ? Math.abs(Math.cos(st.timeMs * 0.022 + phaseOff)) * (h * 0.14) : 0
+    const lean = caught ? -0.35 : running ? 0.24 : 0
+    const hipY = ry - h * 0.44 - bob
+    const shX = rx + Math.sin(lean) * (h * 0.3)
+    const shY = hipY - Math.cos(lean) * (h * 0.3)
+    const headX = shX + Math.sin(lean) * (h * 0.18)
+    const headY = shY - Math.cos(lean) * (h * 0.18)
+
+    ctx.save()
+    ctx.strokeStyle = caught ? RED : color
+    ctx.fillStyle = '#071124'
+    ctx.shadowColor = caught ? RED : color
+    ctx.shadowBlur = 8
+    ctx.lineWidth = Math.max(2.2, h * 0.1)
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+
+    // Head
+    ctx.beginPath()
+    ctx.arc(headX, headY, h * 0.15, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.stroke()
+
+    // Torso
+    ctx.beginPath()
+    ctx.moveTo(shX, shY)
+    ctx.lineTo(rx, hipY)
+    // Pumping arms
+    ctx.moveTo(shX, shY + h * 0.04)
+    ctx.lineTo(shX + stride * h * 0.28, shY + h * 0.24)
+    ctx.moveTo(shX, shY + h * 0.04)
+    ctx.lineTo(shX - stride * h * 0.28, shY + h * 0.24)
+    // Striding legs
+    ctx.moveTo(rx, hipY)
+    ctx.lineTo(rx + stride * h * 0.28, ry - bob * 0.5)
+    ctx.moveTo(rx, hipY)
+    ctx.lineTo(rx - stride * h * 0.28, ry - bob * 0.5)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  for (const lane of activeLanes()) {
+    const ls = st.lanes[lane]
+    const color = lane === 'P1' ? P1_COLOR : P2_COLOR
+    const lx0 = activeSoloHud?.pureSolo ? rect.x + 8 : lane === 'P1' ? rect.x + 8 : rect.x + rect.w / 2 + 8
+    const lx1 = activeSoloHud?.pureSolo ? rect.x + rect.w - 8 : lane === 'P1' ? rect.x + rect.w / 2 - 8 : rect.x + rect.w - 8
+    const caughtAge = st.timeMs - ls.lastCaughtMs
+    const shakeX = caughtAge >= 0 && caughtAge < 220 ? Math.sin(caughtAge * 0.14) * (1 - caughtAge / 220) * 10 * rect.scale : 0
+
+    ctx.save()
+    if (shakeX !== 0) ctx.translate(shakeX, 0)
+    if (caughtAge >= 0 && caughtAge < 750) {
+      const bp = liveBodyScreenPos(rect, frame, lane, (lx0 + lx1) / 2, rect.y + rect.h * 0.52, lx0 + 44, lx1 - 44)
+      drawHitImpactFx(ctx, rect, {
+        laneLeftX: lx0,
+        laneRightX: lx1,
+        hitX: bp.x,
+        hitY: bp.y,
+        hitAgeMs: caughtAge,
+        pillText: isPt ? '⚡ APANHADO! −12%' : '⚡ CAUGHT! −12%',
+        sparks: ['👁', '⚡', '💥', '❄️', '⚡'],
+      })
+    }
+    ctx.restore()
+
+    // Race progress bar (P1 top bar, P2 slightly below)
+    const ty = lane === 'P1' ? trackBaseY : trackBaseY + Math.max(26, rect.h * 0.044)
+    const barH = Math.max(12, rect.h * 0.02)
+    ctx.save()
+    ctx.fillStyle = 'rgba(8, 13, 24, 0.88)'
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)'
+    ctx.lineWidth = 2
+    ctx.beginPath()
+    ctx.roundRect(trackX0, ty, trackW, barH, barH / 2)
+    ctx.fill()
+    ctx.stroke()
+
+    const fillW = trackW * (ls.progress / 100)
+    if (fillW > 2) {
+      ctx.fillStyle = color
+      ctx.shadowColor = color
+      ctx.shadowBlur = 10
+      ctx.beginPath()
+      ctx.roundRect(trackX0, ty, fillW, barH, barH / 2)
+      ctx.fill()
+      ctx.shadowBlur = 0
+    }
+
+    // Small animated running avatar right on the progress marker!
+    const isRunning = (st.phase === 'green' || st.phase === 'warn') && ls.motionEnergy > 0.08
+    const isCaught = caughtAge >= 0 && caughtAge < 650
+    drawMiniRunner(trackX0 + fillW, ty + 2, color, isRunning, isCaught, lane === 'P1' ? 0 : 1.7)
+
+    ctx.fillStyle = color
+    ctx.font = `900 ${Math.max(12, Math.round(barH * 0.9))}px system-ui, sans-serif`
+    ctx.textAlign = 'right'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(lane, trackX0 - 10, ty + barH / 2)
+    ctx.textAlign = 'left'
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(`${Math.round(ls.progress)}%`, trackX0 + trackW + 10, ty + barH / 2)
+    ctx.restore()
+  }
+
+  // Finish flag icon at right end of race track
+  ctx.save()
+  ctx.font = '900 22px system-ui, sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('🏁', trackX0 + trackW, trackBaseY - 14)
+  ctx.restore()
+
+  drawTopHud(
+    ctx,
+    rect,
+    getGameMeta('freeze-statue').title,
+    `${Math.round(st.lanes.P1.progress)}%`,
+    `${Math.round(st.lanes.P2.progress)}%`,
     `0:${String(remS).padStart(2, '0')}`,
   )
 }
